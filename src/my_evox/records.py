@@ -30,6 +30,8 @@ class Status(enum.Enum):
 
     # Evaluated, and its answer follows the problem's rules: the only status with a score
     OK = "ok"
+    # Failed a check before evaluation, such as broken evolve-block markers: never evaluated
+    REJECTED = "rejected"
     # The program raised an error, or the evaluator reports another fault of the program
     FAILED = "failed"
     # The program's answer breaks the problem's rules: the evaluator gave it a validity of 0
@@ -138,6 +140,12 @@ class Solution:
     # The change size the strategy asked for ("free", "refine" or "diverge", D13); None for
     # the initial program
     change: str | None
+    # What the program does, in the solution model's words (D38); None for the initial program,
+    # and for a reply that gave none
+    description: str | None = None
+    # The SHA-256 of its code, normalized, which detects duplicates (D40); None for code that
+    # does not parse
+    fingerprint: str | None = None
 
     @property
     def score(self) -> float | None:
@@ -153,6 +161,8 @@ class Solution:
             "strategy_id": self.strategy_id,
             "change": self.change,
             "result": self.result.to_dict(),
+            "description": self.description,
+            "fingerprint": self.fingerprint,
             # Last, so that the short fields stay readable at the start of each line
             "code": self.code,
         }
@@ -169,6 +179,8 @@ class Solution:
                 iteration=data["iteration"],
                 strategy_id=data["strategy_id"],
                 change=data["change"],
+                description=data["description"],
+                fingerprint=data["fingerprint"],
             )
         except KeyError as error:
             raise ValueError(f"a saved solution lacks the key {error}") from None

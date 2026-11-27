@@ -20,7 +20,7 @@ whole run as pseudocode, in the paper's notation.
 | child | the solution an LLM writes in an iteration |
 | iteration | one call to the solution model and the child it writes, checked, evaluated and stored; a selection that yields a failed child is retried, each attempt being an iteration (D35) |
 | status | how a child's evaluation ended: `ok`, `rejected`, `failed`, `timeout`, `invalid` or `error` (D33) |
-| record | a child whose score beats the run's best score at the time it was evaluated |
+| record | a child whose score beats the run's best score at the time it was evaluated, by more than the stagnation threshold $	au$ |
 | strategy | Python code, written by an LLM, that makes the solution loop's choices: the parent, the inspirations, the change size, and a direction (the paper's "search strategy") |
 | inspirations | the solutions shown in the prompt besides the parent |
 | change size | the variation operator asked of the solution model: free, refine or diverge (the paper's π) |
@@ -304,6 +304,11 @@ templates, without examples. The `free` change adds the line "Any change that im
 *Why:* the ablation (D4) then asks for changes exactly as skydiscover does; with directions, the operator
 texts mainly convey the size of a change. skydiscover's refinement template contradicts itself (§13.21);
 it is kept verbatim for that reason.
+- **The packages** are listed in the problem file (`packages`), as the benchmark's `requirements.txt`
+  lists them (numpy and scipy for both math problems): the evaluator's image installs more, for
+  skydiscover's other benchmarks, but the paper's prompts named these.
+- **A failed generation stops the run**, before its first iteration, like a failed test request (D39):
+  skydiscover then runs with empty examples instead.
 
 ### D15. What a strategy can read
 `select` receives a read-only view, kept up to date inside the strategy's worker from the `observe`
@@ -405,6 +410,10 @@ $$
 $g_i > 0$: the child set a record, and $g_i$ is how much it raised the best score. $g_i \le 0$: the child
 landed $|g_i|$ below the best of its moment. Both the score and the stagnation test rest on $g_i$. When
 shown to the strategy model, each $g_i$ is given in score units and as a percentage of the best score.
+- **A record is a gain above $	au$** (D25), in the score as in the stagnation test: a smaller gain is
+  rounding noise between equal solutions.
+  *Why:* in Milestone 2, gains of $2.2 	imes 10^{-16}$ counted as records in the strategy score while
+  the stagnation test ignored them.
 
 ### D24. The strategy score
 Strategy $s$, with children $C_s$ and $n_s$ iterations of its own, scores
@@ -595,6 +604,12 @@ built): the reply contains code that compiles or parses; the code keeps the evol
 outside them is the initial program's (ME-D12); it defines the entry functions the problem file lists; and
 the child is not a duplicate of an earlier solution, by fingerprint (D40). A child that fails a check is
 stored as `rejected` and not evaluated. Statuses are my-evolve's (ME-D7), mapped from skydiscover's evaluator results as in D8.
+- **The checks' order**, as in my-evolve: some code; the evolve blocks (the code outside them put back
+  first); compiling; the entry functions; duplicates. The code compiled, fingerprinted and evaluated is
+  the child's blocks inside the initial program's fixed code; a rejected child keeps the reply's code.
+- **Duplicates of evaluated solutions only**: a rejected solution's fingerprint is not compared, since
+  it was never evaluated and its code may differ from a valid program only in comments, the evolve-block
+  markers among them.
 
 ### D34. Repairing a strategy
 A strategy that fails its checks is sent back in the same conversation: "Your strategy failed: {error}.
@@ -619,6 +634,10 @@ strategies can read them through their view (D15).
 shown, which matters most for ALE-Bench-Lite's C++ programs; and the budget counts LLM calls exactly as
 skydiscover's does. Storing the failures keeps them visible to strategies, which skydiscover's drop
 (§13.8).
+- **A failed call** of the solution model ends its selection, as an `error` does: neither is the
+  program's fault. The run's last iteration ends a selection too.
+- **Stagnation is tested once a selection is over** (D25), so that a strategy is never replaced in the
+  middle of its own selection: the test waits at most two iterations.
 
 ### D36. A strategy that fails while deployed
 A call of `observe` or `select` that raises, runs over its time limit, crashes the worker, or returns an
@@ -655,7 +674,13 @@ my-evolve's prompt (ME-D25), adapted; its text is Appendix A.
 - **No other block**: skydiscover always adds the 3 best of the last 100 solutions; here the strategy
   decides everything the prompt shows.
 - **Every reply includes a description** of the program, for a reader who has never seen another version
-  (ME-D15): inspirations, champions and the strategy prompt depend on it.
+  (ME-D15): inspirations, champions and the strategy prompt depend on it. The rule names the words that
+  compare ("still", "now", "instead", "keeps", "replaces", "this version"), and sends what changed
+  outside the description, where the operator texts' "APPROACH" and "REFINEMENT" paragraphs go.
+  *Why:* in Milestone 2, with the rule alone, 52 of 60 descriptions compared the program with another.
+- **A SEARCH text not found** is reported with its likely cause: the parent holds it with other
+  indentation, or another solution of the prompt holds it.
+  *Why:* in Milestone 2, those were 5 of the 6 misses (the sixth left lines out).
 - **Size**: a budget for the whole prompt (default 60,000 characters, ME-D30); over it, inspirations are
   shown by score and description only, the last ones first.
 
@@ -668,6 +693,10 @@ As in my-evolve (ME-D34), for both models: before the first iteration, each mode
 any failure stops the run, since a run without strategy evolution is not an EvoX run. During the run, a
 failed call of the strategy model counts as a failed repair attempt (D34); 3 failures in a row of a model
 with no alternative in its role stop the run. A failed solution call ends its iteration.
+- **A model with an alternative** that fails 3 calls in a row is dropped for the rest of the run, its
+  role's other weights rescaled, as in my-evolve; a role left without a model stops the run.
+- **Test requests** are recorded in `llm_calls.jsonl` like any call, at iteration 0, so that the
+  run's costs (D6) count them.
 
 ---
 
@@ -800,11 +829,13 @@ make. Write a new version of the parent that scores higher.
 # Rules
 - Change only the code between the EVOLVE-BLOCK-START and EVOLVE-BLOCK-END markers, and
   keep the markers; the code outside them is kept as it is.
-- {language-specific rules: the packages Python programs may import, or the compiler and
-  time limit for C++}
+- {the language's rule; for Python: "The program is written in Python; besides its standard
+  library, it may import {the problem file's packages}." For C++: the compiler and time limit}
 - Higher scores are better.
 - In the description, say what the program does, for a reader who has never seen any
-  other version of it. Never compare it with another program.
+  other version of it. Never compare it with another program: no "still", "now",
+  "instead", "keeps", "replaces" or "this version". Explain what you changed outside
+  the description.
 
 # Reply format
 {one of the two formats below, set per problem (D37)}
@@ -815,7 +846,7 @@ Reply format for a full rewrite (a setting, D37):
 ````text
 Your reply must contain these two parts. You may write anything else around them.
 <DESCRIPTION>
-The program's approach and main ideas, in a few sentences.
+What the program does and how, in a few sentences.
 </DESCRIPTION>
 ```{language}
 the complete program
@@ -827,7 +858,7 @@ Reply format for diffs (every problem of the experiments, D37):
 ````text
 Your reply must contain these two parts. You may write anything else around them.
 <DESCRIPTION>
-The new program's approach and main ideas, in a few sentences.
+What the program does and how, in a few sentences.
 </DESCRIPTION>
 One or more changes, each in this form:
 <<<<<<< SEARCH

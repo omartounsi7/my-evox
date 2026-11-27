@@ -6,16 +6,33 @@ in YAML, holds the rest. For now it holds:
     name: circle_packing                     # names the problem in messages
     description: |                           # what the program must do, shown to the
       ...                                    #   solution model in every prompt
-    llm:
-      model: qwen2.5-coder:3b                # the model's name, as its server knows it
-      api_base: http://localhost:11434/v1    # the server's OpenAI-compatible address
+    entry_functions: [run_packing]           # the functions every child must define at its
+                                             #   top level (D33)
+    attempts_per_selection: 3                # optional: the most attempts at one selection,
+                                             #   each an iteration (D35); 3 if absent
+    packages: [numpy, scipy]                 # optional: the packages programs may import, as
+                                             #   the benchmark's requirements.txt lists them
+    llm:                                     # the models of both roles (D5); the keys up to
+                                             #   solution apply to every model of both roles,
+                                             #   unless a model sets its own
+      api_base: https://api.anthropic.com/v1/  # the server's OpenAI-compatible address
       api_key: ${ANTHROPIC_API_KEY}          # optional: the environment variable holding the
                                              #   API key, never the key itself; a local server
                                              #   needs none
-      max_tokens: 16000                      # optional: the longest reply, in tokens; the
-                                             #   server's default if absent
+      max_tokens: 32000                      # optional: the longest reply, in tokens (32000)
+      timeout: 600                           # optional: seconds to wait for a reply (600)
+      reasoning_effort: medium               # optional, reasoning models only: the provider's
+                                             #   default if absent
       price_input: 0.10                      # optional: dollars per million prompt tokens
       price_output: 0.50                     # optional: dollars per million reply tokens
+      max_failures_in_a_row: 3               # optional: a model failing this often in a row
+                                             #   is dropped; a role left with none stops the run
+      solution:                              # the models that write children: one is drawn
+        - name: claude-haiku-5-5             #   for each call, in proportion to its weight
+          weight: 1                          # optional (1)
+          reasoning: false                   # optional: guessed from the name if absent
+      strategy:                              # the models that write strategies and the
+        - name: claude-haiku-5-5             #   operator texts, laid out the same way
     evaluation:
       timeout: 360                           # seconds an evaluation may take; over it, the
                                              #   child gets the status timeout
@@ -26,6 +43,14 @@ in YAML, holds the rest. For now it holds:
                                              #   in score units, 0 or more
     prompt:                                  # optional
       max_result_chars: 2000                 # each result shown in a prompt is cut to this
+      max_chars: 60000                       # the solution prompt's budget, both messages:
+                                             #   over it, the other solutions lose their code
+      edit_format: diff                      # diff: the model writes SEARCH/REPLACE changes
+                                             #   to the parent (the default, D37); rewrite: it
+                                             #   writes the whole program
+      operator_texts: generated              # generated: the refine and diverge texts carry
+                                             #   examples the strategy model writes at the
+                                             #   start (the default, D14); generic: without
 
 Every key is checked: a missing key, or one the code does not know, is an error that names it
 and says where it is (D45). New keys arrive with the features that use them.
@@ -38,10 +63,32 @@ from typing import Any
 
 import yaml
 
+from my_evox.diffs import DIFF, EDIT_FORMATS
+from my_evox.languages import UnknownLanguageError, language_of
+from my_evox.operators import GENERATED, OPERATOR_TEXT_KINDS
+
 # The file every evaluator folder must hold: the script that scores one program (D3)
 EVALUATOR_SCRIPT = "evaluator.py"
+# The most attempts at one selection when the problem file does not say (D35): skydiscover's
+DEFAULT_ATTEMPTS = 3
 # An API key written as the environment variable holding it, such as ${ANTHROPIC_API_KEY}
 KEY_VARIABLE_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# The keys of the llm section that apply to every model of both roles, unless a model sets its
+# own
+SHARED_MODEL_KEYS = frozenset(
+    {
+        "api_base",
+        "api_key",
+        "max_tokens",
+        "timeout",
+        "reasoning_effort",
+        "price_input",
+        "price_output",
+    }
+)
+# The beginnings of the names of OpenAI's reasoning models, which refuse max_tokens and need
+# max_completion_tokens (as openevolve and my-evolve guess them)
+REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gpt-oss")
 
 
 class ProblemError(ValueError):
@@ -49,22 +96,43 @@ class ProblemError(ValueError):
 
 
 @dataclass(frozen=True)
-class LLMSettings:
-    """The model that writes solutions, and where to reach it."""
+class ModelSettings:
+    """One model of a role: where to reach it, and how to ask it (D5, ME-D31 to ME-D33)."""
 
     # The model's name, as its server knows it
-    model: str
+    name: str
     # The address of the server's OpenAI-compatible interface
     api_base: str
     # The environment variable holding the API key; None for a server that needs none. The key
     # itself is never written in the problem file (D45).
     api_key_env: str | None = None
-    # The longest reply, in tokens; None to leave it to the server
-    max_tokens: int | None = None
+    # The longest reply, in tokens: skydiscover's benchmark setting
+    max_tokens: int = 32_000
+    # How long to wait for one reply, in seconds: skydiscover's benchmark setting
+    timeout: float = 600.0
+    # True for a reasoning model, which takes max_completion_tokens and a reasoning effort
+    reasoning: bool = False
+    # How hard a reasoning model thinks ("low", "medium", "high"); None for the provider's
+    # default, as in the paper's runs
+    reasoning_effort: str | None = None
     # Dollars per million tokens of prompt and of reply, for the cost of each call (D6); None
     # when unknown
     price_input: float | None = None
     price_output: float | None = None
+    # How often its role draws it, relative to the other models' weights
+    weight: float = 1.0
+
+
+@dataclass(frozen=True)
+class LLMSettings:
+    """The models of the two roles (D5): one or more each, drawn by weight."""
+
+    # The models that write children
+    solution: tuple[ModelSettings, ...]
+    # The models that write strategies and the operator texts
+    strategy: tuple[ModelSettings, ...]
+    # A model failing this many calls in a row is dropped for the rest of the run (D39)
+    max_failures_in_a_row: int = 3
 
 
 @dataclass(frozen=True)
@@ -77,10 +145,19 @@ class EvaluationSettings:
 
 @dataclass(frozen=True)
 class PromptSettings:
-    """How the solution prompt is laid out (D38)."""
+    """How the solution prompt is laid out (D38), and how the solution model replies (D37)."""
 
     # The longest any one result of a solution (a metric or an artifact) is shown, in characters
     max_result_chars: int = 2000
+    # The budget of the whole prompt, both messages, in characters (D38, ME-D30): over it, the
+    # other solutions are shown by score and description only, the last ones first
+    max_chars: int = 60_000
+    # "diff" when the model writes SEARCH/REPLACE changes to the parent, "rewrite" when it
+    # writes the whole program; the experiments' problems use diffs, as the paper's runs did
+    edit_format: str = DIFF
+    # "generated" when the refine and diverge texts carry examples the strategy model writes at
+    # the start of the run, "generic" for skydiscover's texts without examples (D14)
+    operator_texts: str = GENERATED
 
 
 @dataclass(frozen=True)
@@ -101,6 +178,9 @@ class Problem:
     name: str
     # What the program must do, shown to the solution model in every prompt
     description: str
+    # The functions every child must define at its top level, such as ("run_packing",): those
+    # the evaluator calls, and those the code outside the evolve blocks calls
+    entry_functions: tuple[str, ...]
     # The program evolution starts from
     initial_program: Path
     # The folder holding the evaluator script, evaluator.py
@@ -113,11 +193,21 @@ class Problem:
     strategies: StrategySettings
     # How the solution prompt is laid out
     prompt: PromptSettings
+    # The most attempts the solution model gets at one selection, each an iteration (D35)
+    attempts_per_selection: int = DEFAULT_ATTEMPTS
+    # The packages programs may import, as the benchmark's requirements.txt lists them; the
+    # prompts name them (D14)
+    packages: tuple[str, ...] = ()
 
     @property
     def evaluator_script(self) -> Path:
         """The script that scores a program: evaluator.py, in the evaluator folder."""
         return self.evaluator_folder / EVALUATOR_SCRIPT
+
+    @property
+    def language(self) -> str:
+        """The language the solutions are written in: the initial program's (D2)."""
+        return language_of(self.initial_program)
 
     @classmethod
     def load(cls, problem_file: Path, initial_program: Path, evaluator_folder: Path) -> "Problem":
@@ -138,36 +228,107 @@ class Problem:
         top = checked_section(
             data,
             "the problem file",
-            required={"name", "description", "llm", "evaluation", "strategies"},
-            optional={"prompt"},
+            required={"name", "description", "entry_functions", "llm", "evaluation", "strategies"},
+            optional={"prompt", "attempts_per_selection", "packages"},
+        )
+        attempts = DEFAULT_ATTEMPTS
+        if "attempts_per_selection" in top:
+            attempts = checked_positive_integer(top, "attempts_per_selection", "the problem file")
+        packages = (
+            checked_packages(top, "packages", "the problem file") if "packages" in top else ()
         )
         return cls(
             name=checked_text(top, "name", "the problem file"),
             description=checked_text(top, "description", "the problem file"),
+            entry_functions=checked_names(top, "entry_functions", "the problem file"),
             initial_program=initial_program,
             evaluator_folder=evaluator_folder,
             llm=build_llm(top["llm"]),
             evaluation=build_evaluation(top["evaluation"]),
             strategies=build_strategies(top["strategies"]),
             prompt=build_prompt(top.get("prompt", {})),
+            attempts_per_selection=attempts,
+            packages=packages,
         )
 
 
 def build_llm(section: Any) -> LLMSettings:
-    """Return the settings of the llm section, checked."""
+    """Return the settings of the llm section, checked.
+
+    The section's keys other than the roles and max_failures_in_a_row apply to every model of
+    both roles; a model's own value wins over them, as in my-evolve.
+    """
     where = "the llm section"
-    optional = {"api_key", "max_tokens", "price_input", "price_output"}
-    llm = checked_section(section, where, required={"model", "api_base"}, optional=optional)
-    api_key_env = checked_key_variable(llm, "api_key", where) if "api_key" in llm else None
-    max_tokens = checked_positive_integer(llm, "max_tokens", where) if "max_tokens" in llm else None
+    optional = SHARED_MODEL_KEYS | {"max_failures_in_a_row"}
+    llm = checked_section(section, where, required={"solution", "strategy"}, optional=optional)
+    shared = {key: value for key, value in llm.items() if key in SHARED_MODEL_KEYS}
+    max_failures = LLMSettings((), ()).max_failures_in_a_row
+    if "max_failures_in_a_row" in llm:
+        max_failures = checked_positive_integer(llm, "max_failures_in_a_row", where)
     return LLMSettings(
-        model=checked_text(llm, "model", where),
-        api_base=checked_text(llm, "api_base", where),
-        api_key_env=api_key_env,
-        max_tokens=max_tokens,
-        price_input=optional_price(llm, "price_input", where),
-        price_output=optional_price(llm, "price_output", where),
+        solution=build_role(llm["solution"], "solution", shared),
+        strategy=build_role(llm["strategy"], "strategy", shared),
+        max_failures_in_a_row=max_failures,
     )
+
+
+def build_role(entries: Any, role: str, shared: dict[str, Any]) -> tuple[ModelSettings, ...]:
+    """Return the models of a role, each with the shared values it does not set itself."""
+    if not isinstance(entries, list) or not entries:
+        raise ProblemError(f"{role!r} in the llm section must be a list of one model or more")
+    models = []
+    for number, entry in enumerate(entries, start=1):
+        where = f"{role} model {number} of the llm section"
+        own_keys = SHARED_MODEL_KEYS | {"weight", "reasoning"}
+        own = checked_section(entry, where, required={"name"}, optional=own_keys)
+        models.append(build_model({**shared, **own}, where))
+    names = [model.name for model in models]
+    if len(set(names)) != len(names):
+        raise ProblemError(f"two {role} models of the llm section have the same name")
+    return tuple(models)
+
+
+def build_model(values: dict[str, Any], where: str) -> ModelSettings:
+    """Return one model's settings from its values and the shared ones, checked; the defaults
+    for what neither gives."""
+    if "api_base" not in values:
+        raise ProblemError(f"missing key 'api_base' for {where}, or in the llm section")
+    name = checked_text(values, "name", where)
+    reasoning = checked_reasoning(values, name, where)
+    given: dict[str, Any] = {"name": name, "reasoning": reasoning}
+    given["api_base"] = checked_text(values, "api_base", where)
+    if "api_key" in values:
+        given["api_key_env"] = checked_key_variable(values, "api_key", where)
+    if "max_tokens" in values:
+        given["max_tokens"] = checked_positive_integer(values, "max_tokens", where)
+    for key in ("timeout", "weight"):
+        if key in values:
+            given[key] = checked_positive_number(values, key, where)
+    if "reasoning_effort" in values:
+        given["reasoning_effort"] = checked_text(values, "reasoning_effort", where)
+    given["price_input"] = optional_price(values, "price_input", where)
+    given["price_output"] = optional_price(values, "price_output", where)
+    return ModelSettings(**given)
+
+
+def checked_reasoning(values: dict[str, Any], name: str, where: str) -> bool:
+    """Return whether a model is a reasoning model: as set, or guessed from its name. Raises
+    ProblemError for a reasoning effort given to a model that is not one."""
+    reasoning = values.get("reasoning", is_reasoning_model(name))
+    if not isinstance(reasoning, bool):
+        raise ProblemError(f"'reasoning' in {where} must be true or false, got {reasoning!r}")
+    if not reasoning and "reasoning_effort" in values:
+        raise ProblemError(
+            f"'reasoning_effort' is for reasoning models only, and {name} is not one "
+            "(set 'reasoning: true' if it is)"
+        )
+    return reasoning
+
+
+def is_reasoning_model(name: str) -> bool:
+    """Guess from its name whether a model is one of OpenAI's reasoning models, as openevolve
+    and my-evolve do; any provider prefix, such as "openai/", is ignored."""
+    return name.rsplit("/", 1)[-1].lower().startswith(REASONING_MODEL_PREFIXES)
 
 
 def optional_price(section: dict[str, Any], key: str, where: str) -> float | None:
@@ -187,12 +348,19 @@ def build_evaluation(section: Any) -> EvaluationSettings:
 def build_prompt(section: Any) -> PromptSettings:
     """Return the settings of the prompt section, checked; the defaults for what it leaves out."""
     where = "the prompt section"
-    prompt = checked_section(section, where, required=set(), optional={"max_result_chars"})
-    if "max_result_chars" not in prompt:
-        return PromptSettings()
-    return PromptSettings(
-        max_result_chars=checked_positive_integer(prompt, "max_result_chars", where)
-    )
+    optional = {"max_chars", "max_result_chars", "edit_format", "operator_texts"}
+    prompt = checked_section(section, where, required=set(), optional=optional)
+    # Only the keys the file gives; PromptSettings has the defaults of the others.
+    given: dict[str, Any] = {}
+    for key in ("max_chars", "max_result_chars"):
+        if key in prompt:
+            given[key] = checked_positive_integer(prompt, key, where)
+    if "edit_format" in prompt:
+        given["edit_format"] = checked_choice(prompt, "edit_format", EDIT_FORMATS, where)
+    if "operator_texts" in prompt:
+        kinds = OPERATOR_TEXT_KINDS
+        given["operator_texts"] = checked_choice(prompt, "operator_texts", kinds, where)
+    return PromptSettings(**given)
 
 
 def build_strategies(section: Any) -> StrategySettings:
@@ -206,9 +374,14 @@ def build_strategies(section: Any) -> StrategySettings:
 
 
 def check_paths(initial_program: Path, evaluator_folder: Path) -> None:
-    """Raise ProblemError if the initial program or the evaluator script does not exist."""
+    """Raise ProblemError if the initial program or the evaluator script does not exist, or if
+    the initial program is in no language my-evox handles."""
     if not initial_program.is_file():
         raise ProblemError(f"the initial program {initial_program} does not exist")
+    try:
+        language_of(initial_program)
+    except UnknownLanguageError as error:
+        raise ProblemError(str(error)) from None
     if not (evaluator_folder / EVALUATOR_SCRIPT).is_file():
         raise ProblemError(f"the evaluator folder {evaluator_folder} has no {EVALUATOR_SCRIPT}")
 
@@ -247,6 +420,33 @@ def checked_text(section: dict[str, Any], key: str, where: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ProblemError(f"{key!r} in {where} must be some text")
     return value
+
+
+def checked_names(section: dict[str, Any], key: str, where: str) -> tuple[str, ...]:
+    """Return the value of a key that must hold a list of one or more function names."""
+    value = section[key]
+    names_ok = isinstance(value, list) and value
+    if not names_ok or not all(isinstance(name, str) and name.isidentifier() for name in value):
+        message = f"{key!r} in {where} must be a list of one or more function names, got {value!r}"
+        raise ProblemError(message)
+    return tuple(value)
+
+
+def checked_packages(section: dict[str, Any], key: str, where: str) -> tuple[str, ...]:
+    """Return the value of a key that must hold a list of package names, maybe empty."""
+    value = section[key]
+    if not isinstance(value, list) or not all(isinstance(name, str) and name for name in value):
+        raise ProblemError(f"{key!r} in {where} must be a list of package names, got {value!r}")
+    return tuple(value)
+
+
+def checked_choice(section: dict[str, Any], key: str, choices: tuple[str, ...], where: str) -> str:
+    """Return the value of a key that must hold one of choices."""
+    value = section[key]
+    if value not in choices:
+        allowed = " or ".join(choices)
+        raise ProblemError(f"{key!r} in {where} must be {allowed}, got {value!r}")
+    return str(value)
 
 
 def checked_key_variable(section: dict[str, Any], key: str, where: str) -> str:

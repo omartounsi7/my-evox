@@ -61,6 +61,18 @@ class StoreTest(unittest.TestCase):
             store.add(solution_with_score(score))
         self.assertEqual(store.counts_by_status(), {Status.OK: 2, Status.FAILED: 1})
 
+    def test_each_fingerprint_names_its_first_solution_rejected_ones_left_out(self) -> None:
+        """A failed solution counts, being evaluated; a rejected one does not."""
+        first = replace(solution_with_score(0.1), fingerprint="f1")
+        again = replace(solution_with_score(0.2), fingerprint="f1")
+        failed = replace(solution_with_score(None), fingerprint="f2")
+        rejected_result = Result.failure(Status.REJECTED, "the program does not compile")
+        rejected = replace(failed, id="other", fingerprint="f3", result=rejected_result)
+        store = Store()
+        for solution in (first, again, failed, rejected):
+            store.add(solution)
+        self.assertEqual(store.fingerprints, {"f1": first.id, "f2": failed.id})
+
 
 if __name__ == "__main__":
     unittest.main()

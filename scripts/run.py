@@ -25,7 +25,7 @@ from pathlib import Path
 
 from my_evox.containers import ContainerError, ContainerRunner
 from my_evox.evaluator import Evaluator, LocalRunner, Runner
-from my_evox.llm import MissingKeyError, OpenAICompatibleLLM
+from my_evox.llm import Ensemble, MissingKeyError
 from my_evox.loop import RunError, run
 from my_evox.problem import Problem, ProblemError
 from my_evox.records import format_score
@@ -93,13 +93,16 @@ def make_runner(problem: Problem, unsafe_local: bool, run_id: str) -> Runner:
 
 def run_problem(problem: Problem, parsed: argparse.Namespace, output: Path, seed: int) -> Store:
     """Run the problem with its runner, whose containers are removed however the run ends."""
-    # One model writes both solutions and strategies, for now (separate roles: step 2.10).
-    model = OpenAICompatibleLLM(problem.llm)
+    # The models of the two roles (D5), each an ensemble of one model or more
+    llm = problem.llm
+    solution_models = Ensemble.from_settings(llm.solution, llm.max_failures_in_a_row)
+    strategy_models = Ensemble.from_settings(llm.strategy, llm.max_failures_in_a_row)
     # Identifies the run, and labels its containers
     run_id = uuid.uuid4().hex
     with make_runner(problem, parsed.unsafe_local_evaluation, run_id) as runner:
         evaluator = Evaluator(runner)
-        return run(problem, model, model, evaluator, parsed.iterations, output, seed, run_id)
+        models = (solution_models, strategy_models)
+        return run(problem, *models, evaluator, parsed.iterations, output, seed, run_id)
 
 
 def main(arguments: list[str]) -> int:

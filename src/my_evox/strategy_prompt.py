@@ -1,7 +1,7 @@
 """The strategy prompt, in its basic form: what the strategy model is asked after a stagnation.
 
-The system message, the same for the whole run, says what a strategy is, the texts of the three
-change sizes (D13: the direction never says how far to move), the interface of the class
+The system message, the same for the whole run, says what a strategy is, the run's texts of the
+three change sizes (D13: the direction never says how far to move), the interface of the class
 EvolvedSearchStrategy, the constraints and the reply format (Appendix B's, shortened).
 The user message gives the problem's description; the best scores so far, with the best
 solution's results (the evaluator's metrics and artifacts, which say what a score means); and
@@ -9,7 +9,7 @@ the current strategy: its direction, its score and its code. Appendix B's full p
 archive of past strategies and the population statistics, arrives in steps 4.3 to 4.6.
 """
 
-from my_evox.operators import DIVERGE_TEXT, FREE_TEXT, REFINE_TEXT
+from my_evox.operators import OperatorTexts
 from my_evox.prompt import Prompt
 from my_evox.records import StrategyRecord, format_score
 from my_evox.solution_prompt import results_text
@@ -52,8 +52,8 @@ The text the solution LLM sees for each change size:
    - __init__(self, rng): rng is a random.Random of your own; make every random draw with it.
    - observe(self, child): called after every child is stored, in order; update your own
      state here. child has the fields id, code, score (None unless it works), parent_id,
-     iteration and change; child.result.status.value is "ok", "failed", "invalid",
-     "timeout" or "error".
+     iteration and change; child.result.status.value is "ok", "rejected", "failed",
+     "invalid", "timeout" or "error".
    - select(self, view): view is a tuple of the working solutions, each with the fields id,
      score and code. Return Selection(parent_id, change, inspiration_ids), where change is
      "free", "refine" or "diverge", and inspiration_ids lists at most {max_inspirations} ids
@@ -80,8 +80,8 @@ the complete class
 
 
 def build(
+    system: str,
     problem_description: str,
-    window: int,
     store: Store,
     iteration: int,
     iterations: int,
@@ -91,7 +91,8 @@ def build(
 ) -> Prompt:
     """Return the prompt asking for a strategy to replace current, whose score is current_score.
 
-    Each of the best solution's results is cut to max_result_chars.
+    system is the run's system message (system_message). Each of the best solution's results
+    is cut to max_result_chars.
     """
     sections = [
         f"# Problem\n{problem_description.strip()}\nHigher scores are better.",
@@ -99,17 +100,18 @@ def build(
         current_strategy_section(current, current_score),
         "# Task\nAnalyse the run, then write a new direction and the class that serves it.",
     ]
-    return Prompt(system=system_message(window), user="\n\n".join(sections))
+    return Prompt(system=system, user="\n\n".join(sections))
 
 
-def system_message(window: int) -> str:
-    """Return the system message, the same for every strategy of a run."""
+def system_message(window: int, operator_texts: OperatorTexts) -> str:
+    """Return the system message, the same for every strategy of a run: it shows the run's
+    texts of the three change sizes."""
     return SYSTEM_MESSAGE.format(
         window=window,
         max_inspirations=MAX_INSPIRATIONS,
-        free_text=FREE_TEXT,
-        refine_text=REFINE_TEXT.strip(),
-        diverge_text=DIVERGE_TEXT.strip(),
+        free_text=operator_texts.text("free"),
+        refine_text=operator_texts.refine.strip(),
+        diverge_text=operator_texts.diverge.strip(),
     )
 
 

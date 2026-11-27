@@ -1,31 +1,50 @@
 """The run: the initial program, then one iteration after another (D8), and the strategy loop.
 
-Each iteration, the active strategy selects a parent, inspirations and a change size; the
-solution model writes a child from the prompt, which carries the strategy's direction; the child
-is evaluated, stored, written to the run folder, shown to the strategy, and judged.
+The active strategy selects a parent, inspirations and a change size; the solution model
+writes a child from the prompt, which carries the strategy's direction; the child is checked
+(D33; one that fails a check is rejected, never evaluated), evaluated, stored, written to the
+run folder, shown to the strategy, and judged. That is one iteration. A child that fails is
+followed by another attempt at the same selection, its prompt showing the failed attempts, up
+to attempts_per_selection attempts, each an iteration (D35).
 
-When the active strategy stagnates, the strategy model writes a new one; the run waits
-meanwhile, since only one strategy is active (K = 1, D22). A new strategy that passes its
-checks is deployed and the old one retired. One that fails is rejected, and the old strategy
-keeps running for another trial of W children. A deployed strategy that fails while it runs is
-stood in for by the random strategy for that call (D36; strikes arrive in step 3.4).
+When the active strategy stagnates, which is tested once a selection is over, the strategy
+model writes a new one; the run waits meanwhile, since only one strategy is active (K = 1,
+D22). A new strategy that passes its checks is deployed and the old one retired. One that fails
+is rejected, and the old strategy keeps running for another trial of W children. A deployed
+strategy that fails while it runs is stood in for by the random strategy for that call (D36;
+strikes arrive in step 3.4).
 
-Every call to a model, failed ones included, is recorded in llm_calls.jsonl with its tokens,
-time and cost (D6), and the totals of each role are printed at the end.
+Each role, solution and strategy, has an ensemble of models (D5); each call draws one with the
+run's generator. Before anything else, every model gets a test request, and a failed one stops
+the run (D39); a model failing too often in a row is dropped, and a role left without one stops
+the run. Every call to a model, test requests and failed calls included, is recorded in
+llm_calls.jsonl with its tokens, time and cost (D6), and the totals of each role are printed at
+the end.
 """
 
+import random
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from my_evox import console, solution_prompt, strategy_prompt
+from my_evox.checks import MarkerError, Rejected, check_child, split_evolve_blocks
 from my_evox.evaluator import Evaluator
 from my_evox.judge import Judge
-from my_evox.llm import LLM, LLMError, LLMReply
+from my_evox.languages import fingerprint
+from my_evox.llm import CHECK_PROMPT, LLM, Ensemble, LLMError, LLMReply, NoModelLeft
+from my_evox.operators import (
+    GENERATED,
+    GENERIC_TEXTS,
+    OperatorTextError,
+    OperatorTexts,
+    generation_prompt,
+    texts_from_reply,
+)
 from my_evox.problem import Problem
 from my_evox.prompt import Prompt
-from my_evox.records import LLMCall, Solution, StrategyRecord, Usage, new_id
-from my_evox.replies import extract_code
+from my_evox.records import LLMCall, Result, Solution, Status, StrategyRecord, Usage, new_id
+from my_evox.replies import ParsedReply, parse_reply
 from my_evox.run_folder import RunFolder
 from my_evox.store import Store
 from my_evox.strategies import SearchStrategy, Selection, random_strategy_code, strategy_rng
@@ -40,6 +59,9 @@ from my_evox.strategy_writer import StrategyReply, parse_strategy_reply
 # The two roles a model can have (D5)
 SOLUTION_ROLE = "solution"
 STRATEGY_ROLE = "strategy"
+# The statuses after which a selection is tried again (D35): the program's faults. An error is
+# the infrastructure's fault, and is not retried.
+RETRIED_STATUSES = (Status.REJECTED, Status.FAILED, Status.TIMEOUT, Status.INVALID)
 
 
 class RunError(Exception):
@@ -60,8 +82,8 @@ class Run:
     def __init__(
         self,
         problem: Problem,
-        solution_llm: LLM,
-        strategy_llm: LLM,
+        solution_models: Ensemble,
+        strategy_models: Ensemble,
         evaluator: Evaluator,
         folder: RunFolder,
         iterations: int,
@@ -69,15 +91,21 @@ class Run:
         run_id: str,
     ) -> None:
         self.problem: Problem = problem
-        # The models that write solutions and strategies
-        self.solution_llm: LLM = solution_llm
-        self.strategy_llm: LLM = strategy_llm
+        # The initial program's code, whose code outside the evolve blocks every child keeps
+        self.initial_code: str = problem.initial_program.read_text(encoding="utf-8")
+        # The models of the two roles (D5), by role
+        self.models: dict[str, Ensemble] = {
+            SOLUTION_ROLE: solution_models,
+            STRATEGY_ROLE: strategy_models,
+        }
         self.evaluator: Evaluator = evaluator
         self.folder: RunFolder = folder
         # How many iterations the run makes in all
         self.iterations: int = iterations
-        # The run's seed, from which every strategy's random generator is derived (D44)
+        # The run's seed, from which every random generator is derived (D44)
         self.seed: int = seed
+        # The run's own generator, for the framework's draws: which model answers a call
+        self.rng: random.Random = random.Random(seed)
         # Identifies the run, and labels its containers
         self.run_id: str = run_id
         # What each role's calls took
@@ -92,14 +120,16 @@ class Run:
         self.strategies_written: int = 0
         # Judges the active strategy from its children
         self.judge: Judge = Judge(problem.strategies.window, problem.strategies.threshold)
+        # The texts of the change sizes (D14): skydiscover's generic ones until start() settles
+        # the run's
+        self.operator_texts: OperatorTexts = GENERIC_TEXTS
 
     def start(self) -> None:
-        """Evaluate and keep the initial program. Raises RunError if it gets no score."""
-        code = self.problem.initial_program.read_text(encoding="utf-8")
-        result = self.evaluator.evaluate(code)
-        if not result.works:
-            raise RunError(f"the initial program gets no score: {result.error}")
-        initial = Solution(new_id(), code, result, None, 0, None, None)
+        """Send every model its test request, evaluate and keep the initial program, settle the
+        run's operator texts, and check the random strategy. Raises RunError if one fails."""
+        self.check_models()
+        initial = self.evaluated_initial_program()
+        self.operator_texts = self.written_operator_texts()
         self.folder.save_run_info(self.run_info())
         self.keep(initial)
         # The random strategy is checked like any other, though it is the framework's own code.
@@ -109,6 +139,55 @@ class Run:
             raise RunError(f"the random strategy fails its checks: {error}") from error
         self.folder.save_strategy(self.active.record)
 
+    def check_models(self) -> None:
+        """Send every model of both roles a test request, recorded like any call (D39).
+
+        Raises RunError at the first that fails: a run without one of its roles is no EvoX run.
+        """
+        for role, ensemble in self.models.items():
+            for model in ensemble.models:
+                try:
+                    self.call(model, CHECK_PROMPT, role, iteration=0)
+                except LLMError as error:
+                    raise RunError(f"the {role} model's test request failed: {error}") from error
+
+    def evaluated_initial_program(self) -> Solution:
+        """Return the initial program, evaluated.
+
+        Raises RunError if its evolve blocks are broken (every child's are checked against
+        them), or if it gets no score.
+        """
+        try:
+            split_evolve_blocks(self.initial_code, self.problem.language)
+        except MarkerError as error:
+            raise RunError(f"the initial program's evolve blocks are broken: {error}") from None
+        result = self.evaluator.evaluate(self.initial_code)
+        if not result.works:
+            raise RunError(f"the initial program gets no score: {result.error}")
+        code_fingerprint = fingerprint(self.initial_code, self.problem.language)
+        return Solution(
+            new_id(), self.initial_code, result, None, 0, None, None, fingerprint=code_fingerprint
+        )
+
+    def written_operator_texts(self) -> OperatorTexts:
+        """Return the run's operator texts, saved in the run folder (D14): skydiscover's generic
+        ones, or ones with examples the strategy model writes now, as the problem file asks.
+
+        Raises RunError if the strategy model's call fails, or its reply holds no examples.
+        """
+        texts = GENERIC_TEXTS
+        if self.problem.prompt.operator_texts == GENERATED:
+            problem = self.problem
+            evaluator_code = problem.evaluator_script.read_text(encoding="utf-8")
+            prompt = generation_prompt(problem.description, evaluator_code, problem.packages)
+            try:
+                reply = self.ask(STRATEGY_ROLE, prompt, iteration=0)
+                texts = texts_from_reply(reply)
+            except (LLMError, OperatorTextError) as error:
+                raise RunError(f"the operator texts could not be written: {error}") from error
+        self.folder.save_operator_texts(texts.to_dict())
+        return texts
+
     def run_info(self) -> dict[str, object]:
         """Return what run.json says of the run: its id, seed, models and system messages."""
         return {
@@ -117,28 +196,57 @@ class Run:
             "problem": self.problem.name,
             "iterations": self.iterations,
             "models": {
-                SOLUTION_ROLE: self.solution_llm.name,
-                STRATEGY_ROLE: self.strategy_llm.name,
+                role: [model.name for model in ensemble.models]
+                for role, ensemble in self.models.items()
             },
             "system_messages": {
-                SOLUTION_ROLE: solution_prompt.system_message(self.problem.description),
-                STRATEGY_ROLE: strategy_prompt.system_message(self.problem.strategies.window),
+                SOLUTION_ROLE: solution_prompt.system_message(self.problem),
+                STRATEGY_ROLE: self.strategy_system_message(),
             },
         }
 
-    def iterate(self, iteration: int) -> None:
-        """Run one iteration: select, ask the solution model, evaluate, keep, observe, judge.
+    def strategy_system_message(self) -> str:
+        """Return the strategy prompt's system message, the same for the whole run."""
+        return strategy_prompt.system_message(self.problem.strategies.window, self.operator_texts)
 
-        A failed call to the solution model skips the iteration.
+    def run_selection(self, first_iteration: int) -> int:
+        """Run one selection, its first attempt at first_iteration; return the last iteration
+        its attempts used.
+
+        After a child that is rejected, failed, timed out or invalid, the solution model is
+        asked again with the same selection, the failed attempts shown, up to
+        attempts_per_selection attempts in all, each an iteration (D35). A working child, an
+        error (not the program's fault), a failed call or the run's last iteration ends it.
         """
         selection = self.select()
+        failed: list[Solution] = []
+        end = min(first_iteration + self.problem.attempts_per_selection, self.iterations + 1)
+        last_iteration = first_iteration
+        for iteration in range(first_iteration, end):
+            last_iteration = iteration
+            child = self.attempt(selection, failed, iteration)
+            if child is None or child.result.status not in RETRIED_STATUSES:
+                break
+            failed.append(child)
+        # Judged once the selection is over, so that no strategy is replaced in the middle of its
+        # own selection. After the last iteration, a new strategy would never run: none is
+        # written.
+        if self.judge.stagnated() and last_iteration < self.iterations:
+            self.replace_strategy(last_iteration)
+        return last_iteration
+
+    def attempt(
+        self, selection: Selection, failed: list[Solution], iteration: int
+    ) -> Solution | None:
+        """Make one attempt at a selection: ask the solution model, then check, evaluate, keep,
+        observe and judge the child. Return the child; None if the call failed, which skips the
+        iteration."""
+        prompt = self.prompt_for(selection, failed)
         try:
-            reply = self.ask(
-                self.solution_llm, self.prompt_for(selection), SOLUTION_ROLE, iteration
-            )
+            reply = self.ask(SOLUTION_ROLE, prompt, iteration)
         except LLMError as error:
             print(console.skipped_line(iteration, self.iterations, str(error)))
-            return
+            return None
         child = self.make_child(reply, selection, iteration)
         # The child is judged against the best score of its moment, before it joins the store.
         best_before = self.store.best_score()
@@ -146,9 +254,7 @@ class Run:
         self.show_child(child)
         self.judge.record(child, best_before)
         self.print_iteration(iteration, child)
-        # After the last iteration, a new strategy would never run: none is written.
-        if self.judge.stagnated() and iteration < self.iterations:
-            self.replace_strategy(iteration)
+        return child
 
     def finish(self) -> None:
         """Write the active strategy's final score to strategies.jsonl, and print what each
@@ -158,26 +264,45 @@ class Run:
         for role, usage in self.usage.items():
             print(console.usage_line(role, usage))
 
-    def ask(
-        self, llm: LLM, prompt: Prompt, role: str, iteration: int, strategy: int | None = None
-    ) -> str:
-        """Ask a model, record the call, and return the reply's text.
+    def ask(self, role: str, prompt: Prompt, iteration: int, strategy: int | None = None) -> str:
+        """Ask a model of the role, drawn by weight; record the call; return the reply's text.
 
         strategy is the number of the strategy being written, for a strategy call. Raises
-        LLMError, once the failed call is recorded, if the model gives no reply.
+        LLMError, once the failed call is recorded and counted against its model, if the model
+        gives no reply; RunError if every model of the role has been dropped (D39).
+        """
+        ensemble = self.models[role]
+        try:
+            model = ensemble.draw(self.rng)
+        except NoModelLeft as error:
+            raise RunError(f"the run stops: no {role} model is left, {error}") from error
+        try:
+            reply = self.call(model, prompt, role, iteration, strategy)
+        except LLMError:
+            ensemble.record_failure(model.name)
+            raise
+        ensemble.record_success(model.name)
+        return reply.text
+
+    def call(
+        self, model: LLM, prompt: Prompt, role: str, iteration: int, strategy: int | None = None
+    ) -> LLMReply:
+        """Ask one model, record the call, and return the reply.
+
+        Raises LLMError, once the failed call is recorded, if the model gives no reply.
         """
         started = time.monotonic()
         try:
-            reply = llm.complete(prompt)
+            reply = model.complete(prompt)
         except LLMError as error:
             # A failed call has no reply: it is recorded with no tokens, and its error.
-            failed = LLMReply("", llm.name, 0, 0, time.monotonic() - started)
+            failed = LLMReply("", model.name, 0, 0, time.monotonic() - started)
             self.record_call(
-                call_record(role, iteration, strategy, prompt, failed, llm, str(error))
+                call_record(role, iteration, strategy, prompt, failed, model, str(error))
             )
             raise
-        self.record_call(call_record(role, iteration, strategy, prompt, reply, llm, None))
-        return reply.text
+        self.record_call(call_record(role, iteration, strategy, prompt, reply, model, None))
+        return reply
 
     def record_call(self, call: LLMCall) -> None:
         """Write a call to llm_calls.jsonl, and count it in its role's usage."""
@@ -194,22 +319,35 @@ class Run:
             print(console.strategy_failed_line(self.active.record.number, str(error), consequence))
             return self.random_strategy.select(view)
 
-    def prompt_for(self, selection: Selection) -> Prompt:
-        """Return the solution prompt for a selection: its parent, inspirations and direction."""
+    def prompt_for(self, selection: Selection, failed: list[Solution]) -> Prompt:
+        """Return the solution prompt for a selection: its parent, inspirations and direction,
+        and its failed attempts so far."""
         request = solution_prompt.Request(
             parent=self.store.get(selection.parent_id),
             inspirations=[self.store.get(solution_id) for solution_id in selection.inspiration_ids],
             direction=self.active.record.direction,
-            change=selection.change,
+            change_text=self.operator_texts.text(selection.change),
             best_score=self.store.best_score(),
-            max_result_chars=self.problem.prompt.max_result_chars,
+            failed_attempts=list(failed),
         )
-        return solution_prompt.build(self.problem.description, request)
+        return solution_prompt.build(self.problem, request)
 
     def make_child(self, reply: str, selection: Selection, iteration: int) -> Solution:
-        """Return the child written in the reply, evaluated, and tagged with its origins."""
-        code = extract_code(reply)
-        result = self.evaluator.evaluate(code)
+        """Return the child written in the reply, evaluated, and tagged with its origins, its
+        description and its fingerprint.
+
+        A child that fails a check is kept with the code the reply gave, rejected; one that
+        passes them all is kept with the code that was evaluated (D33).
+        """
+        parent = self.store.get(selection.parent_id)
+        edit_format = self.problem.prompt.edit_format
+        # The other solutions, by the names the prompt gave them, for the diffs' errors
+        others = {
+            f"Solution {number}": self.store.get(solution_id).code
+            for number, solution_id in enumerate(selection.inspiration_ids, start=1)
+        }
+        parsed = parse_reply(reply, self.problem.language, parent.code, edit_format, others)
+        code, result = self.check_and_evaluate(parsed)
         return Solution(
             id=new_id(),
             code=code,
@@ -218,7 +356,28 @@ class Run:
             iteration=iteration,
             strategy_id=self.active.record.id,
             change=selection.change,
+            description=parsed.description,
+            fingerprint=fingerprint(code, self.problem.language),
         )
+
+    def check_and_evaluate(self, parsed: ParsedReply) -> tuple[str, Result]:
+        """Return the child's code and its result: the checked code, evaluated; or, if the
+        reply gives no program or the program fails a check, the reply's code, rejected with
+        the reason, never evaluated."""
+        if parsed.error is not None:
+            return parsed.code, Result.failure(Status.REJECTED, parsed.error)
+        problem = self.problem
+        try:
+            code = check_child(
+                parsed.code,
+                self.initial_code,
+                problem.language,
+                problem.entry_functions,
+                self.store.fingerprints,
+            )
+        except Rejected as rejection:
+            return parsed.code, Result.failure(Status.REJECTED, str(rejection))
+        return code, self.evaluator.evaluate(code)
 
     def keep(self, solution: Solution) -> None:
         """Store a solution and write it to the run folder, with best_program if it is the best."""
@@ -268,7 +427,7 @@ class Run:
         number = self.strategies_written
         prompt = self.strategy_prompt(iteration)
         try:
-            text = self.ask(self.strategy_llm, prompt, STRATEGY_ROLE, iteration, number)
+            text = self.ask(STRATEGY_ROLE, prompt, iteration, number)
             reply = parse_strategy_reply(text)
         except (LLMError, StrategyError) as error:
             self.reject(number, None, str(error))
@@ -287,8 +446,8 @@ class Run:
     def strategy_prompt(self, iteration: int) -> Prompt:
         """Return the prompt asking the strategy model to replace the active strategy."""
         return strategy_prompt.build(
+            self.strategy_system_message(),
             self.problem.description,
-            self.problem.strategies.window,
             self.store,
             iteration,
             self.iterations,
@@ -367,8 +526,8 @@ def initial_strategy(random_strategy: LoadedStrategy) -> ActiveStrategy:
 
 def run(
     problem: Problem,
-    solution_llm: LLM,
-    strategy_llm: LLM,
+    solution_models: Ensemble,
+    strategy_models: Ensemble,
     evaluator: Evaluator,
     iterations: int,
     output: Path,
@@ -377,13 +536,15 @@ def run(
 ) -> Store:
     """Run the whole evolution and return its store of solutions.
 
-    Raises RunError if the initial program gets no score, and FileExistsError if output already
-    holds a run.
+    Raises RunError if a model fails its test request, if the initial program gets no score, or
+    if a role is left without a model; FileExistsError if output already holds a run.
     """
     folder = RunFolder(output, problem.initial_program.suffix)
-    the_run = Run(problem, solution_llm, strategy_llm, evaluator, folder, iterations, seed, run_id)
+    models = (solution_models, strategy_models)
+    the_run = Run(problem, *models, evaluator, folder, iterations, seed, run_id)
     the_run.start()
-    for iteration in range(1, iterations + 1):
-        the_run.iterate(iteration)
+    iteration = 1
+    while iteration <= iterations:
+        iteration = the_run.run_selection(iteration) + 1
     the_run.finish()
     return the_run.store

@@ -6,10 +6,14 @@ from dataclasses import replace
 from fakes import GREEDY_STRATEGY, solution_with_score, strategy_reply
 
 from my_evox import strategy_prompt
+from my_evox.operators import GENERIC_TEXTS
 from my_evox.records import Result, StrategyRecord
 from my_evox.store import Store
 from my_evox.strategy_loader import StrategyError
 from my_evox.strategy_writer import parse_strategy_reply
+
+# The system message of a run with W = 5 and the generic operator texts
+SYSTEM = strategy_prompt.system_message(5, GENERIC_TEXTS)
 
 
 class ParseTest(unittest.TestCase):
@@ -52,7 +56,7 @@ class StrategyPromptTest(unittest.TestCase):
             store.add(solution_with_score(score))
         current = StrategyRecord("id", 0, "active", "class RandomStrategy: ...", None, None)
         prompt = strategy_prompt.build(
-            "Return a large number.", 5, store, 4, 30, current, -0.2, 2000
+            SYSTEM, "Return a large number.", store, 4, 30, current, -0.2, 2000
         )
         self.assertIn("none of its last 5 children", prompt.system)
         # The three change sizes' texts, and the rule that the direction leaves them alone (D13)
@@ -79,7 +83,7 @@ class StrategyPromptTest(unittest.TestCase):
         metrics = {"sum_radii": 2.6298, "target_ratio": 0.998}
         store.add(replace(best, result=Result.ok(0.998, metrics, {"note": "x" * 50})))
         current = StrategyRecord("id", 0, "active", "class RandomStrategy: ...", None, None)
-        prompt = strategy_prompt.build("Pack circles.", 5, store, 2, 30, current, 0.4, 20)
+        prompt = strategy_prompt.build(SYSTEM, "Pack circles.", store, 2, 30, current, 0.4, 20)
         # The note is cut to 20 characters, its name included
         results = "sum_radii 2.6298; target_ratio 0.998; note: " + "x" * 11 + "..."
         self.assertIn(f"The best solution's results: {results}\n", prompt.user)

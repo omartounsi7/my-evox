@@ -72,5 +72,7 @@ select = ["E", "W", "F", "I", "B", "UP", "N"]
 ignore = ["N818"]
 
 [tool.ruff.lint.per-file-ignores]
-# skydiscover's operator templates are kept verbatim (D14), long lines included
+# skydiscover's operator templates and prompt are kept verbatim (D14), long lines and spaces at
+# line ends included
 "src/my_evox/operators.py" = ["E501"]
+"src/my_evox/operator_prompt.py" = ["E501", "W291"]

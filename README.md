@@ -46,17 +46,22 @@ image is built the first time it is needed, which takes a few minutes; the conta
 the run ends. `--unsafe-local-evaluation` runs the evaluator folder's `evaluator.py` as a plain process
 on this machine instead, with your files and your network: it is for the tests' toy problem.
 
-A run needs the problem file's model reachable: for now it writes both the solutions and, whenever
-the active strategy stagnates, its replacement. Circle packing's problem file names `claude-haiku-5-5`,
-reached through Anthropic's OpenAI-compatible endpoint. The key is named by its environment variable,
-never written in the file:
+A run needs the problem file's models reachable, in two roles: the solution models write the
+children, the strategy models the strategies and the operator texts' examples. Each role lists one
+model or more; each call draws one by its weight. Every model gets a test request before the run
+starts, and a failed one stops the run. Circle packing's problem file names `claude-haiku-5-5` in
+both roles, reached through Anthropic's OpenAI-compatible endpoint. The key is named by its
+environment variable, never written in the file:
 
 ```yaml
 llm:
-  model: claude-haiku-5-5
   api_base: https://api.anthropic.com/v1/
   api_key: ${ANTHROPIC_API_KEY}   # the variable holding the key
-  max_tokens: 16000               # the longest reply, in tokens; the server's default if absent
+  max_tokens: 16000               # the longest reply, in tokens (32,000 if absent)
+  solution:                       # the keys above apply to every model of both roles
+    - name: claude-haiku-5-5
+  strategy:
+    - name: claude-haiku-5-5
 ```
 
 so the variable must be set before a run (in PowerShell: `$env:ANTHROPIC_API_KEY = "sk-ant-..."`).

@@ -4,7 +4,7 @@ and a model that replies with texts written in advance."""
 from pathlib import Path
 
 from my_evox.evaluator import Evaluator, LocalRunner
-from my_evox.llm import LLM, LLMReply
+from my_evox.llm import CHECK_PROMPT, LLM, LLMError, LLMReply
 from my_evox.problem import Problem
 from my_evox.prompt import Prompt
 from my_evox.records import Result, Solution, Status, new_id
@@ -46,7 +46,9 @@ def solution_with_score(score: float | None, iteration: int = 1) -> Solution:
 class FakeLLM(LLM):
     """An LLM that returns replies written in advance, in order, and remembers the prompts.
 
-    A reply that is an exception is raised instead of returned, as a failing model would.
+    A reply that is an exception is raised instead of returned, as a failing model would. The
+    test request every run starts with (D39) is answered apart: it uses up no reply, and is
+    not remembered with the prompts.
     """
 
     def __init__(
@@ -55,18 +57,25 @@ class FakeLLM(LLM):
         name: str = "fake-model",
         price_input: float | None = None,
         price_output: float | None = None,
+        check_error: LLMError | None = None,
     ) -> None:
         super().__init__(name, price_input, price_output)
         # The replies still to give, first one first
         self.replies: list[str | Exception] = list(replies)
         # Every prompt received, in order
         self.prompts: list[Prompt] = []
+        # What the test request raises; None when it succeeds
+        self.check_error: LLMError | None = check_error
 
     def complete(self, prompt: Prompt) -> LLMReply:
         """Return the next reply written in advance, or raise it if it is an exception.
 
         The tokens are counted as one per word of the user message and of the reply.
         """
+        if prompt == CHECK_PROMPT:
+            if self.check_error is not None:
+                raise self.check_error
+            return LLMReply("OK", self.name, 5, 1, 0.01)
         self.prompts.append(prompt)
         if not self.replies:
             raise AssertionError("FakeLLM: no reply left to give")

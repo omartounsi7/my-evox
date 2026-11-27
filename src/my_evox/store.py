@@ -2,6 +2,11 @@
 
 The framework alone adds solutions. Strategies never touch the store: they read a view of it,
 a tuple of frozen records, so that nothing they do can change a solution (D11).
+
+The store also knows which solution first had each fingerprint, for the duplicate check (D33,
+D40). Rejected solutions are left out of it: they were never evaluated, and their code is the
+reply's, which may differ from the code the checks would have evaluated only by its comments,
+the evolve-block markers among them.
 """
 
 import math
@@ -25,12 +30,17 @@ class Store:
     def __init__(self) -> None:
         # Every solution, by id; a dict keeps the order in which they were added
         self.solutions: dict[str, Solution] = {}
+        # The id of the first solution with each fingerprint, rejected solutions left out
+        self.fingerprints: dict[str, str] = {}
 
     def add(self, solution: Solution) -> None:
         """Keep a new solution. Raises ValueError if its id is already taken."""
         if solution.id in self.solutions:
             raise ValueError(f"the store already holds a solution with the id {solution.id}")
         self.solutions[solution.id] = solution
+        if solution.fingerprint is None or solution.result.status is Status.REJECTED:
+            return
+        self.fingerprints.setdefault(solution.fingerprint, solution.id)
 
     def get(self, solution_id: str) -> Solution:
         """Return the solution with this id. Raises KeyError if there is none."""

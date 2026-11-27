@@ -5,10 +5,16 @@ name: toy
 description: |
   Write a function solve() that returns a number. The larger the number, the higher the score.
 
+# The function a child must define: the evaluator calls it
+entry_functions: [solve]
+
 # Never reached: the tests replace the model with a fake one
 llm:
-  model: fake-model
   api_base: http://localhost:1/v1
+  solution:
+    - name: fake-model
+  strategy:
+    - name: fake-model
 
 # Seconds an evaluation may take: the toy's take milliseconds
 evaluation:
@@ -18,3 +24,12 @@ evaluation:
 strategies:
   window: 2
   threshold: 0.0
+
+# The fake replies of most tests are whole programs, and most tests give the fake strategy
+# model no reply for the operator texts; the tests of diffs and of the texts set their own
+prompt:
+  edit_format: rewrite
+  operator_texts: generic
+
+# Most tests make one attempt per selection; the retry tests set their own number
+attempts_per_selection: 1

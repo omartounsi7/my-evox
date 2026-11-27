@@ -9,24 +9,32 @@ import json
 import random
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from fakes import GREEDY_STRATEGY, TOY, FakeLLM, strategy_reply, toy_evaluator, toy_problem
 
-from my_evox.llm import LLMError
+from my_evox.llm import Ensemble, LLMError
 from my_evox.loop import RunError, run
 from my_evox.problem import Problem
-from my_evox.records import Solution
+from my_evox.records import Solution, Status
 from my_evox.replies import find_code_block
 from my_evox.store import Store
 from my_evox.strategies import random_strategy_code
 from my_evox.strategy_loader import load_strategy, replay_and_check
 
+
+def toy_reply(body: str, before: str = "") -> str:
+    """Return a reply holding a toy program's evolve block, whose solve() runs body."""
+    block = f"# EVOLVE-BLOCK-START\ndef solve():\n    {body}\n# EVOLVE-BLOCK-END\n"
+    return f"{before}```python\n{block}```"
+
+
 # What the fake solution model replies: better programs, one that raises, one without code
-BETTER = "Here is a better one:\n```python\ndef solve():\n    return 5\n```"
-EVEN_BETTER = "```python\ndef solve():\n    return 7\n```"
-RAISES = "```python\ndef solve():\n    raise ValueError('no answer')\n```"
+BETTER = toy_reply("return 5", before="Here is a better one:\n")
+EVEN_BETTER = toy_reply("return 7")
+RAISES = toy_reply("raise ValueError('no answer')")
 NO_CODE = "Sorry, I cannot help with that."
 
 # A strategy that passes its check, then fails at its first real call
@@ -56,23 +64,26 @@ class LoopTest(unittest.TestCase):
 
     def run_toy(
         self,
-        solution_model: FakeLLM,
+        solution_model: FakeLLM | Ensemble,
         iterations: int,
         strategy_model: FakeLLM | None = None,
         problem: Problem | None = None,
     ) -> Store:
         """Run the toy problem (W = 2) with fake models, keeping what it prints in self.console.
 
-        Without a strategy model, the run must never ask for a strategy: the fake one given has
-        no reply to give.
+        A fake model is the only one of its role; an ensemble is used as it is. Without a
+        strategy model, the run must never ask for a strategy: the fake one given has no reply
+        to give.
         """
         problem = problem or toy_problem()
-        strategy_model = strategy_model or FakeLLM([])
+        if isinstance(solution_model, FakeLLM):
+            solution_model = Ensemble([solution_model])
+        strategy_models = Ensemble([strategy_model or FakeLLM([])])
         with contextlib.redirect_stdout(self.console):
             return run(
                 problem,
                 solution_model,
-                strategy_model,
+                strategy_models,
                 toy_evaluator(problem),
                 iterations,
                 self.output,
@@ -91,10 +102,126 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(initial.score, 0.1)
         self.assertEqual(better.score, 0.5)
         self.assertIn("ValueError: no answer", raises.result.error or "")
-        # A reply without code is evaluated as it is, and fails as a program
-        self.assertIsNone(no_code.score)
+        # A reply without code is taken whole, and has no evolve block: it is rejected
+        self.assertEqual(no_code.result.status, Status.REJECTED)
+        self.assertIn("markers were changed: no evolve block", no_code.result.error or "")
         self.assertEqual([solution.iteration for solution in store.all()], [0, 1, 2, 3])
         self.assertIs(store.best(), better)
+
+    def test_a_child_keeps_the_initial_programs_code_outside_its_blocks(self) -> None:
+        """The code the reply writes outside the evolve block is replaced; a child with broken
+        markers is rejected, never evaluated, and shown to the strategy like any child."""
+        rewritten = toy_reply("return 5").replace("```python\n", "```python\nimport os\n")
+        broken = toy_reply("return 6").replace("# EVOLVE-BLOCK-END\n", "")
+        store = self.run_toy(FakeLLM([rewritten, broken]), iterations=2)
+        initial, kept, rejected = store.all()
+        before_block = initial.code.split("# EVOLVE-BLOCK-START")[0]
+        block = "# EVOLVE-BLOCK-START\ndef solve():\n    return 5\n# EVOLVE-BLOCK-END\n"
+        self.assertEqual(kept.code, before_block + block)
+        self.assertEqual(kept.score, 0.5)
+        self.assertEqual((rejected.result.status, rejected.result.duration), (Status.REJECTED, 0))
+        self.assertIn("without a # EVOLVE-BLOCK-END after it", rejected.result.error or "")
+        # The rejected child keeps the code the reply gave, for the record
+        self.assertIn("return 6", rejected.code)
+        self.assertIn("iteration 2/2: rejected: the evolve-block markers", self.console.getvalue())
+
+    def test_children_that_do_not_compile_or_lack_an_entry_function_are_rejected(self) -> None:
+        no_compile = toy_reply("return (5")
+        no_solve = toy_reply("return 5").replace("def solve():", "def answer():")
+        store = self.run_toy(FakeLLM([no_compile, no_solve]), iterations=2)
+        reasons = [child.result.error or "" for child in store.all()[1:]]
+        self.assertIn("the program does not compile: '(' was never closed", reasons[0])
+        self.assertIn("must define the function solve() at its top level", reasons[1])
+
+    def test_a_child_identical_to_an_earlier_solution_costs_no_evaluation(self) -> None:
+        """A copy of the initial program with a comment added is rejected; every solution's
+        fingerprint is saved."""
+        code = (TOY / "initial_program.py").read_text(encoding="utf-8")
+        copy = "```python\n" + code.replace("return 1.0", "return 1.0  # unchanged") + "```"
+        store = self.run_toy(FakeLLM([copy]), iterations=1)
+        initial, duplicate = store.all()
+        self.assertEqual(duplicate.result.status, Status.REJECTED)
+        self.assertEqual(duplicate.result.error, f"same program as {initial.id[:8]}")
+        self.assertEqual(duplicate.fingerprint, initial.fingerprint)
+        lines = (self.output / "programs.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(json.loads(lines[0])["fingerprint"], initial.fingerprint)
+
+    def run_with_retries(self, replies: list[str | Exception], iterations: int) -> FakeLLM:
+        """Run the toy problem with 3 attempts per selection, and a window too large for any
+        stagnation; return the solution model."""
+        model = FakeLLM(replies)
+        toy = toy_problem()
+        strategies = replace(toy.strategies, window=10)
+        problem = replace(toy, attempts_per_selection=3, strategies=strategies)
+        self.run_toy(model, iterations=iterations, problem=problem)
+        return model
+
+    def test_retries_stop_at_the_first_working_child(self) -> None:
+        """The retry shows the failed attempt; the next selection starts afresh."""
+        model = self.run_with_retries([RAISES, BETTER, EVEN_BETTER], iterations=3)
+        first, retry, next_selection = (prompt.user for prompt in model.prompts)
+        self.assertNotIn("# Failed attempts", first)
+        self.assertIn("# Failed attempts\n## Attempt 1: failed\nError: ", retry)
+        self.assertIn("ValueError: no answer\n```python\n", retry)
+        self.assertIn("raise ValueError('no answer')", retry.split("# Failed attempts")[1])
+        self.assertNotIn("# Failed attempts", next_selection)
+
+    def test_retries_stop_at_the_third_attempt_and_each_is_an_iteration(self) -> None:
+        """The second attempt repeats the first: a duplicate, rejected, is a failed attempt too."""
+        third = toy_reply("raise ValueError('still none')")
+        model = self.run_with_retries([RAISES, RAISES, third, BETTER], iterations=4)
+        prompts = [prompt.user for prompt in model.prompts]
+        self.assertEqual(len(prompts), 4)
+        self.assertIn("## Attempt 2: rejected\nError: same program as ", prompts[2])
+        self.assertNotIn("# Failed attempts", prompts[3])
+        lines = (self.output / "programs.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([json.loads(line)["iteration"] for line in lines], [0, 1, 2, 3, 4])
+
+    def test_the_last_iteration_ends_a_selection(self) -> None:
+        model = self.run_with_retries([RAISES, RAISES], iterations=2)
+        self.assertEqual(len(model.prompts), 2)
+
+    def test_no_retry_after_an_error_or_a_failed_call(self) -> None:
+        """An evaluator that breaks (here, the program kills it) is not the program's fault."""
+        kills = toy_reply("import os; os._exit(3)")
+        down = LLMError("fake-model: down")
+        model = self.run_with_retries([kills, BETTER, down, BETTER], iterations=4)
+        prompts = [prompt.user for prompt in model.prompts]
+        self.assertFalse(any("# Failed attempts" in prompt for prompt in prompts))
+        self.assertIn("iteration 1/4: error", self.console.getvalue())
+
+    def test_an_initial_program_without_evolve_blocks_stops_the_run(self) -> None:
+        program = self.output.parent / "no_blocks.py"
+        program.write_text("def solve():\n    return 1.0\n", encoding="utf-8")
+        problem = Problem.load(TOY / "problem.yaml", program, TOY / "evaluator")
+        with self.assertRaisesRegex(RunError, "evolve blocks are broken: no evolve block"):
+            self.run_toy(FakeLLM([]), iterations=1, problem=problem)
+
+    def test_a_childs_description_is_kept_and_saved(self) -> None:
+        """A reply's description stays with its child; a reply without one keeps its code."""
+        described = "<DESCRIPTION>Returns five.</DESCRIPTION>\n" + BETTER
+        store = self.run_toy(FakeLLM([described, EVEN_BETTER]), iterations=2)
+        initial, five, seven = store.all()
+        self.assertEqual((initial.description, five.description), (None, "Returns five."))
+        self.assertEqual((seven.description, seven.score), (None, 0.7))
+        lines = (self.output / "programs.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(json.loads(lines[1])["description"], "Returns five.")
+
+    def test_diffs_are_applied_to_the_parent(self) -> None:
+        """In the diff format, a change applies to the initial program; a change whose SEARCH
+        text is not in the parent gives no program, which is not evaluated."""
+        toy = toy_problem()
+        problem = replace(toy, prompt=replace(toy.prompt, edit_format="diff"))
+        applies = "<<<<<<< SEARCH\n    return 1.0\n=======\n    return 5.0\n>>>>>>> REPLACE"
+        misses = "<<<<<<< SEARCH\n    return 9.0\n=======\n    return 7.0\n>>>>>>> REPLACE"
+        model = FakeLLM([applies, misses])
+        store = self.run_toy(model, iterations=2, problem=problem)
+        initial, five, missed = store.all()
+        self.assertEqual(five.code, initial.code.replace("return 1.0", "return 5.0"))
+        self.assertEqual(five.score, 0.5)
+        self.assertIsNone(missed.score)
+        self.assertIn("change 1 of 1 does not apply", missed.result.error or "")
+        self.assertIn("<<<<<<< SEARCH", model.prompts[0].system)
 
     def test_children_are_tagged_with_their_origins(self) -> None:
         store = self.run_toy(FakeLLM([BETTER]), iterations=1)
@@ -196,24 +323,87 @@ class LoopTest(unittest.TestCase):
         text = (self.output / "llm_calls.jsonl").read_text(encoding="utf-8")
         calls = [json.loads(line) for line in text.splitlines()]
         kinds = [(call["role"], call["iteration"], call["strategy"]) for call in calls]
+        # First the test requests (D39), then the run's calls
+        checks = [("solution", 0, None), ("strategy", 0, None)]
         expected = [("solution", i, None) for i in (1, 2, 3, 4)]
-        self.assertEqual(kinds, [*expected, ("strategy", 4, 1), ("solution", 5, None)])
-        self.assertEqual(calls[1]["error"], "fake-model: down")
-        self.assertIsNone(calls[1]["reply"])
-        self.assertEqual(calls[4]["reply"], strategy_reply(GREEDY_STRATEGY))
+        self.assertEqual(kinds, [*checks, *expected, ("strategy", 4, 1), ("solution", 5, None)])
+        self.assertEqual(calls[0]["user_message"], "Reply with the word OK.")
+        self.assertEqual(calls[3]["error"], "fake-model: down")
+        self.assertIsNone(calls[3]["reply"])
+        self.assertEqual(calls[6]["reply"], strategy_reply(GREEDY_STRATEGY))
         # Tokens and cost, summed per role: the solution model has prices, the strategy model not
         solution_in = sum(call["input_tokens"] for call in calls if call["role"] == "solution")
         printed = self.console.getvalue()
-        self.assertIn(f"solution model: 5 calls, {solution_in} tokens in", printed)
-        self.assertIn("strategy model: 1 calls", printed)
+        self.assertIn(f"solution model: 6 calls, {solution_in} tokens in", printed)
+        self.assertIn("strategy model: 2 calls", printed)
         self.assertIn("cost unknown", printed)
+
+    def test_a_failed_test_request_stops_the_run_before_any_iteration(self) -> None:
+        """D39: a run without one of its roles is no EvoX run."""
+        broken = FakeLLM([], name="broken", check_error=LLMError("broken: unauthorized"))
+        with self.assertRaisesRegex(RunError, "strategy model's test request failed: broken"):
+            self.run_toy(FakeLLM([BETTER]), iterations=1, strategy_model=broken)
+        self.assertFalse((self.output / "programs.jsonl").exists())
+
+    def test_three_failures_in_a_row_of_the_only_model_stop_the_run(self) -> None:
+        """Each failed call ends its selection; the fourth call finds no model left."""
+        down = LLMError("fake-model: down")
+        with self.assertRaisesRegex(RunError, "no solution model is left"):
+            self.run_toy(FakeLLM([down, down, down, BETTER]), iterations=5)
+        self.assertEqual(self.console.getvalue().count("skipped: fake-model: down"), 3)
+
+    def test_a_failing_model_is_dropped_and_the_other_goes_on(self) -> None:
+        """With an alternative in its role, a model failing three times in a row is dropped."""
+        down = LLMError("flaky: down")
+        flaky = FakeLLM([down] * 3, name="flaky")
+        steady = FakeLLM([BETTER] * 20, name="steady")
+        toy = toy_problem()
+        problem = replace(toy, strategies=replace(toy.strategies, window=50))
+        store = self.run_toy(Ensemble([flaky, steady]), iterations=12, problem=problem)
+        self.assertEqual(len(flaky.prompts), 3)
+        self.assertEqual(len(store.all()), 1 + 12 - 3)
 
     def test_run_json_holds_the_id_the_seed_and_the_system_messages(self) -> None:
         self.run_toy(FakeLLM([BETTER]), iterations=1)
         info = json.loads((self.output / "run.json").read_text(encoding="utf-8"))
         self.assertEqual((info["run_id"], info["seed"], info["problem"]), ("test-run", 1, "toy"))
+        self.assertEqual(info["models"], {"solution": ["fake-model"], "strategy": ["fake-model"]})
         self.assertIn("# Problem", info["system_messages"]["solution"])
         self.assertIn("EvolvedSearchStrategy", info["system_messages"]["strategy"])
+
+    def test_generated_operator_texts_reach_both_prompts_and_the_run_folder(self) -> None:
+        """The strategy model writes the examples before the first iteration; the greedy
+        strategy's refine then shows them to the solution model."""
+        toy = toy_problem()
+        prompt_settings = replace(toy.prompt, operator_texts="generated")
+        problem = replace(toy, prompt=prompt_settings, packages=("numpy",))
+        examples = (
+            "### EXPLORATION\nEXAMPLES OF DIFFERENT approaches:\n- larger constants\n"
+            "### EXPLOITATION\nEXAMPLES OF REFINEMENT strategies:\n- one more digit\n"
+        )
+        solution_model = FakeLLM([BETTER, RAISES, RAISES, EVEN_BETTER])
+        strategy_model = FakeLLM([examples, strategy_reply(GREEDY_STRATEGY)])
+        self.run_toy(solution_model, 4, strategy_model=strategy_model, problem=problem)
+        asked = strategy_model.prompts[0].user
+        self.assertIn("```\nnumpy\n```", asked)
+        self.assertIn("print(json.dumps(result))", asked)
+        refine = "### Examples\nEXAMPLES OF REFINEMENT strategies:\n- one more digit\n"
+        self.assertIn(refine, solution_model.prompts[3].user)
+        self.assertIn(refine, strategy_model.prompts[1].system)
+        saved = json.loads((self.output / "operator_texts.json").read_text(encoding="utf-8"))
+        self.assertIn(refine, saved["refine"])
+        calls = (self.output / "llm_calls.jsonl").read_text(encoding="utf-8").splitlines()
+        # After the two test requests
+        first = json.loads(calls[2])
+        self.assertEqual(
+            (first["role"], first["iteration"], first["strategy"]), ("strategy", 0, None)
+        )
+
+    def test_operator_texts_without_examples_stop_the_run(self) -> None:
+        toy = toy_problem()
+        problem = replace(toy, prompt=replace(toy.prompt, operator_texts="generated"))
+        with self.assertRaisesRegex(RunError, "operator texts could not be written: .*EXPLORATION"):
+            self.run_toy(FakeLLM([]), 1, strategy_model=FakeLLM(["No idea."]), problem=problem)
 
     def test_a_failed_strategy_model_call_is_a_rejection(self) -> None:
         solution_model = FakeLLM([RAISES] * 3)
@@ -245,7 +435,8 @@ class LoopTest(unittest.TestCase):
 
     def test_an_initial_program_without_a_score_stops_the_run(self) -> None:
         broken = self.output.parent / "broken.py"
-        broken.write_text("def solve():\n    return 'nothing'\n", encoding="utf-8")
+        code = "# EVOLVE-BLOCK-START\ndef solve():\n    return 'nothing'\n# EVOLVE-BLOCK-END\n"
+        broken.write_text(code, encoding="utf-8")
         problem = Problem.load(TOY / "problem.yaml", broken, TOY / "evaluator")
         with self.assertRaisesRegex(RunError, "not a number"):
             self.run_toy(FakeLLM([]), iterations=1, problem=problem)

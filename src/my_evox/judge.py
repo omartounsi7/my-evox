@@ -1,11 +1,12 @@
 """The judge, in its basic form: how the active strategy is doing, from its children (D23 to D25).
 
 Each child's gain is g = s - b, its score s minus the run's best score b just before it was
-evaluated (D23); a failed child's gain is minus infinity. A child with g > 0 set a record.
+evaluated (D23); a failed child's gain is minus infinity. A child with g > tau set a record:
+smaller gains are rounding noise between equal solutions.
 
 The active strategy's basic score is the sum of its records' gains or, if it set none, its best
-gain: how close it came (D24). It stagnates when none of its last W children set a record above
-tau (D25), and it is judged only once it has had W children: its trial.
+gain: how close it came (D24). It stagnates when none of its last W children set a record
+(D25), and it is judged only once it has had W children: its trial.
 
 For now tau is absolute, and the score has neither the weight nor the square root of D24: both
 arrive in steps 4.1 and 4.2.
@@ -56,8 +57,12 @@ class Judge:
         return gain
 
     def records(self) -> list[float]:
-        """Return the gains of the children that set a record, in order."""
-        return [gain for gain in self.gains if gain > 0]
+        """Return the gains of the children that set a record above tau, in order.
+
+        The same rule as the stagnation test's: a smaller gain is rounding noise between equal
+        solutions (Milestone 2 saw gains of 2.2e-16 scored as records).
+        """
+        return [gain for gain in self.gains if gain > self.threshold]
 
     def strategy_score(self) -> float | None:
         """Return the sum of the records' gains, or the best gain if there is no record.

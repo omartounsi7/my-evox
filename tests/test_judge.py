@@ -69,6 +69,13 @@ class StagnationTest(unittest.TestCase):
         judge_children(judge, [0.505, 0.506], best=0.5)
         self.assertTrue(judge.stagnated())
 
+    def test_a_gain_below_tau_is_no_record_in_the_score_either(self) -> None:
+        """The score then is the closest approach, not a sum of noise (Milestone 2)."""
+        judge = Judge(window=2, threshold=0.01)
+        judge_children(judge, [0.505, 0.502], best=0.5)
+        self.assertEqual(judge.records(), [])
+        self.assertAlmostEqual(judge.strategy_score() or 0.0, 0.005)
+
     def test_a_new_strategy_starts_from_nothing(self) -> None:
         judge = Judge(window=2, threshold=0.0)
         best = judge_children(judge, [0.6, 0.4, 0.4], best=0.5)

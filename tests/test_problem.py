@@ -14,9 +14,13 @@ MIN_MAX_MIN_DIST = Path(__file__).parent.parent / "problems" / "min_max_min_dist
 VALID_FILE = """\
 name: toy
 description: Return a large number.
+entry_functions: [solve]
 llm:
-  model: fake-model
   api_base: http://localhost:1/v1
+  solution:
+    - name: fake-model
+  strategy:
+    - name: fake-strategist
 evaluation:
   timeout: 20
 strategies:
@@ -40,7 +44,8 @@ class ProblemTest(unittest.TestCase):
         problem = self.load_text(VALID_FILE)
         self.assertEqual(problem.name, "toy")
         self.assertEqual(problem.description, "Return a large number.")
-        self.assertEqual(problem.llm.model, "fake-model")
+        self.assertEqual(problem.llm.solution[0].name, "fake-model")
+        self.assertEqual(problem.llm.strategy[0].name, "fake-strategist")
         self.assertEqual(problem.evaluator_script, TOY / "evaluator" / "evaluator.py")
         self.assertEqual(problem.strategies.window, 3)
         self.assertEqual(problem.strategies.threshold, 0.5)
@@ -63,17 +68,23 @@ class ProblemTest(unittest.TestCase):
         self.assertIn("exactly 14 points in 3D space", min_max_min_dist.description)
         self.assertEqual(min_max_min_dist.evaluation.timeout, 360)
 
+    def with_llm_keys(self, shared: str = "", solution_model: str = "") -> Problem:
+        """Load VALID_FILE with lines added to its llm section and to its solution model."""
+        text = VALID_FILE.replace("  solution:\n", shared + "  solution:\n")
+        text = text.replace("    - name: fake-model\n", "    - name: fake-model\n" + solution_model)
+        return self.load_text(text)
+
     def test_a_missing_key_is_named_with_its_place(self) -> None:
         text = VALID_FILE.replace("  api_base: http://localhost:1/v1\n", "")
-        with self.assertRaisesRegex(ProblemError, "missing key 'api_base' in the llm section"):
+        missing = "missing key 'api_base' for solution model 1 of the llm section"
+        with self.assertRaisesRegex(ProblemError, missing):
             self.load_text(text)
 
     def test_an_unknown_key_is_named_with_its_place(self) -> None:
         with self.assertRaisesRegex(ProblemError, "unknown key 'colour' in the problem file"):
             self.load_text(VALID_FILE + "colour: blue\n")
-        text = VALID_FILE.replace("  model:", "  temperature: 0.7\n  model:")
         with self.assertRaisesRegex(ProblemError, "unknown key 'temperature' in the llm section"):
-            self.load_text(text)
+            self.with_llm_keys(shared="  temperature: 0.7\n")
 
     def test_errors_name_the_file(self) -> None:
         with self.assertRaisesRegex(ProblemError, "problem.yaml"):
@@ -82,28 +93,61 @@ class ProblemTest(unittest.TestCase):
     def test_text_values_must_be_text(self) -> None:
         with self.assertRaisesRegex(ProblemError, "'description' in the problem file"):
             self.load_text(VALID_FILE.replace("Return a large number.", "''"))
-        with self.assertRaisesRegex(ProblemError, "'model' in the llm section"):
-            self.load_text(VALID_FILE.replace("fake-model", "3"))
+        with self.assertRaisesRegex(ProblemError, "'name' in strategy model 1 of the llm section"):
+            self.load_text(VALID_FILE.replace("fake-strategist", "3"))
 
-    def test_the_key_variable_and_max_tokens_are_optional(self) -> None:
-        self.assertIsNone(self.load_text(VALID_FILE).llm.api_key_env)
-        self.assertIsNone(self.load_text(VALID_FILE).llm.max_tokens)
-        extra = "  api_key: ${ANTHROPIC_API_KEY}\n  max_tokens: 16000\n"
-        text = VALID_FILE.replace("evaluation:", extra + "evaluation:")
-        llm = self.load_text(text).llm
-        self.assertEqual((llm.api_key_env, llm.max_tokens), ("ANTHROPIC_API_KEY", 16000))
+    def test_the_models_settings_have_skydiscovers_defaults(self) -> None:
+        """D5: 32,000 tokens and 600 s; no key for a local server; the provider's effort."""
+        model = self.load_text(VALID_FILE).llm.solution[0]
+        settings = (model.api_key_env, model.max_tokens, model.timeout, model.weight)
+        self.assertEqual(settings, (None, 32_000, 600.0, 1.0))
+        self.assertEqual((model.reasoning, model.reasoning_effort), (False, None))
+        self.assertEqual(self.load_text(VALID_FILE).llm.max_failures_in_a_row, 3)
+
+    def test_shared_keys_apply_to_both_roles_unless_a_model_sets_its_own(self) -> None:
+        shared = "  api_key: ${ANTHROPIC_API_KEY}\n  max_tokens: 16000\n  timeout: 300\n"
+        problem = self.with_llm_keys(shared, solution_model="      max_tokens: 8000\n")
+        solution, strategy = problem.llm.solution[0], problem.llm.strategy[0]
+        self.assertEqual((solution.api_key_env, solution.max_tokens), ("ANTHROPIC_API_KEY", 8000))
+        self.assertEqual((strategy.max_tokens, strategy.timeout), (16000, 300.0))
 
     def test_a_key_written_in_the_file_is_refused(self) -> None:
         for value in ("sk-ant-secret", "ANTHROPIC_API_KEY", "'${A}${B}'"):
-            with self.subTest(value=value):
-                text = VALID_FILE.replace("evaluation:", f"  api_key: {value}\nevaluation:")
-                with self.assertRaisesRegex(ProblemError, "must name an environment variable"):
-                    self.load_text(text)
+            for place in ("shared", "model"):
+                with self.subTest(value=value, place=place):
+                    with self.assertRaisesRegex(ProblemError, "must name an environment variable"):
+                        if place == "shared":
+                            self.with_llm_keys(shared=f"  api_key: {value}\n")
+                        else:
+                            self.with_llm_keys(solution_model=f"      api_key: {value}\n")
 
-    def test_max_tokens_is_a_whole_number_of_at_least_one(self) -> None:
-        text = VALID_FILE.replace("evaluation:", "  max_tokens: 0\nevaluation:")
-        with self.assertRaisesRegex(ProblemError, "'max_tokens' in the llm section"):
-            self.load_text(text)
+    def test_numbers_are_checked(self) -> None:
+        for line, key in [
+            ("  max_tokens: 0\n", "max_tokens"),
+            ("  timeout: -1\n", "timeout"),
+            ("  max_failures_in_a_row: 0\n", "max_failures_in_a_row"),
+        ]:
+            with self.subTest(key=key), self.assertRaisesRegex(ProblemError, f"'{key}'"):
+                self.with_llm_keys(shared=line)
+        with self.assertRaisesRegex(ProblemError, "'weight' in solution model 1"):
+            self.with_llm_keys(solution_model="      weight: 0\n")
+
+    def test_a_role_is_a_list_of_models_with_distinct_names(self) -> None:
+        with self.assertRaisesRegex(ProblemError, "'strategy' in the llm section must be a list"):
+            self.load_text(VALID_FILE.replace("    - name: fake-strategist\n", "    []\n"))
+        twice = VALID_FILE.replace("    - name: fake-model\n", "    - name: a\n    - name: a\n")
+        with self.assertRaisesRegex(ProblemError, "two solution models .* the same name"):
+            self.load_text(twice)
+
+    def test_reasoning_models_are_guessed_from_their_names(self) -> None:
+        """As in my-evolve: only reasoning models take a reasoning effort."""
+        gpt = self.load_text(VALID_FILE.replace("fake-model", "openai/gpt-5")).llm.solution[0]
+        self.assertTrue(gpt.reasoning)
+        with self.assertRaisesRegex(ProblemError, "'reasoning_effort' is for reasoning models"):
+            self.with_llm_keys(solution_model="      reasoning_effort: high\n")
+        lines = "      reasoning: true\n      reasoning_effort: high\n"
+        model = self.with_llm_keys(solution_model=lines).llm.solution[0]
+        self.assertEqual((model.reasoning, model.reasoning_effort), (True, "high"))
 
     def test_the_time_limit_is_a_number_above_zero(self) -> None:
         self.assertEqual(self.load_text(VALID_FILE).evaluation.timeout, 20.0)
@@ -118,6 +162,52 @@ class ProblemTest(unittest.TestCase):
         self.assertEqual(problem.prompt.max_result_chars, 300)
         with self.assertRaisesRegex(ProblemError, "'max_result_chars' in the prompt section"):
             self.load_text(VALID_FILE + "prompt:\n  max_result_chars: 0\n")
+
+    def test_the_entry_functions_are_a_list_of_names(self) -> None:
+        self.assertEqual(self.load_text(VALID_FILE).entry_functions, ("solve",))
+        for value in ("[]", "solve", "[solve, 2]", "['not a name']"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ProblemError, "list of one or more function names"):
+                    self.load_text(VALID_FILE.replace("[solve]", value))
+
+    def test_attempts_per_selection_is_three_unless_set(self) -> None:
+        """skydiscover's number of attempts (D35)."""
+        self.assertEqual(self.load_text(VALID_FILE).attempts_per_selection, 3)
+        problem = self.load_text(VALID_FILE + "attempts_per_selection: 1\n")
+        self.assertEqual(problem.attempts_per_selection, 1)
+        with self.assertRaisesRegex(ProblemError, "'attempts_per_selection' in the problem file"):
+            self.load_text(VALID_FILE + "attempts_per_selection: 0\n")
+
+    def test_the_prompts_budget_is_60000_characters_unless_set(self) -> None:
+        """D38's budget for the whole solution prompt."""
+        self.assertEqual(self.load_text(VALID_FILE).prompt.max_chars, 60_000)
+        problem = self.load_text(VALID_FILE + "prompt:\n  max_chars: 5000\n")
+        self.assertEqual(problem.prompt.max_chars, 5000)
+        with self.assertRaisesRegex(ProblemError, "'max_chars' in the prompt section"):
+            self.load_text(VALID_FILE + "prompt:\n  max_chars: -1\n")
+
+    def test_the_operator_texts_are_generated_unless_set_to_generic(self) -> None:
+        """Examples written by the strategy model (D14), or skydiscover's generic texts."""
+        self.assertEqual(self.load_text(VALID_FILE).prompt.operator_texts, "generated")
+        problem = self.load_text(VALID_FILE + "prompt:\n  operator_texts: generic\n")
+        self.assertEqual(problem.prompt.operator_texts, "generic")
+        with self.assertRaisesRegex(ProblemError, "must be generated or generic"):
+            self.load_text(VALID_FILE + "prompt:\n  operator_texts: none\n")
+
+    def test_the_packages_are_an_optional_list_of_names(self) -> None:
+        self.assertEqual(self.load_text(VALID_FILE).packages, ())
+        problem = self.load_text(VALID_FILE + "packages: [numpy, scipy]\n")
+        self.assertEqual(problem.packages, ("numpy", "scipy"))
+        with self.assertRaisesRegex(ProblemError, "'packages' in the problem file"):
+            self.load_text(VALID_FILE + "packages: numpy\n")
+
+    def test_the_edit_format_is_diff_unless_set_to_rewrite(self) -> None:
+        """Diffs, as in the paper's runs (D37); full rewrites are a setting."""
+        self.assertEqual(self.load_text(VALID_FILE).prompt.edit_format, "diff")
+        problem = self.load_text(VALID_FILE + "prompt:\n  edit_format: rewrite\n")
+        self.assertEqual(problem.prompt.edit_format, "rewrite")
+        with self.assertRaisesRegex(ProblemError, "must be diff or rewrite, got 'patch'"):
+            self.load_text(VALID_FILE + "prompt:\n  edit_format: patch\n")
 
     def test_the_window_is_a_whole_number_of_at_least_one(self) -> None:
         for value in ("0", "2.5", "true", "five"):
@@ -147,6 +237,14 @@ class ProblemTest(unittest.TestCase):
             Problem.load(self.problem_file, TOY / "missing.py", TOY / "evaluator")
         with self.assertRaisesRegex(ProblemError, "has no evaluator.py"):
             Problem.load(self.problem_file, TOY / "initial_program.py", TOY)
+
+    def test_the_language_is_the_initial_programs(self) -> None:
+        """Python for a .py file; a program in no known language is refused (D2)."""
+        self.assertEqual(self.load_text(VALID_FILE).language, "python")
+        program = self.problem_file.with_name("initial_program.txt")
+        program.write_text("x = 1\n", encoding="utf-8")
+        with self.assertRaisesRegex(ProblemError, "no known language has the extension '.txt'"):
+            Problem.load(self.problem_file, program, TOY / "evaluator")
 
 
 if __name__ == "__main__":

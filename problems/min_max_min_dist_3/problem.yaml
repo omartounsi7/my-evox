@@ -26,15 +26,26 @@ description: |
   TECHNICAL REQUIREMENTS:
   - **Reproducibility**: Fixed random seeds for all stochastic components
 
-# The model that writes solutions and strategies while my-evox is being built (D5): never the
-# experiment model
+# The function a child must define: the evaluator calls it
+entry_functions: [min_max_dist_dim3_14]
+
+# The packages programs may import, as skydiscover's requirements.txt for this benchmark
+# lists them: the paper's prompts named these two (the image has more, for skydiscover's
+# other benchmarks)
+packages: [numpy, scipy]
+
+# The models of both roles while my-evox is being built (D5), never the experiment model:
+# Claude Haiku 5.5, through Anthropic's OpenAI-compatible endpoint
 llm:
-  model: claude-haiku-5-5
   api_base: https://api.anthropic.com/v1/
   api_key: ${ANTHROPIC_API_KEY}
-  max_tokens: 16000
+  max_tokens: 16000    # enough for Milestone 1's replies (D5's 32,000 is the experiments')
   price_input: 0.10    # dollars per million tokens, for the cost of each call (D6)
   price_output: 0.50
+  solution:            # writes the children
+    - name: claude-haiku-5-5
+  strategy:            # writes the strategies and the operator texts' examples
+    - name: claude-haiku-5-5
 
 # Seconds an evaluation may take: skydiscover's evaluator.timeout for this benchmark
 evaluation:
@@ -45,3 +56,9 @@ strategies:
   window: 5        # W: a strategy stagnates when none of its last 5 children sets a record
   threshold: 1.0e-6   # tau: smaller gains are rounding noise between equal solutions
                       #   (Milestone 1 saw gains of 1e-16 to 1e-9 counted as records)
+
+# How the solution prompt asks for a child, as in the paper's runs: SEARCH/REPLACE changes
+# to the parent (D37), and refine and diverge texts with examples (D14)
+prompt:
+  edit_format: diff
+  operator_texts: generated

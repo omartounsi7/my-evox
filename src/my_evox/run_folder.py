@@ -7,6 +7,7 @@ For now it holds:
     llm_calls.jsonl         one line of JSON per call to a model, failed ones included: its
                             role, user message, reply, tokens, time and cost
     run.json                the run's id, its seed, and the system messages of both prompts
+    operator_texts.json     the texts of the refine and diverge changes the run uses (D14)
     best_program.<ext>      the best solution so far, with the solutions' file extension,
                             rewritten whenever the best changes
 
@@ -27,6 +28,8 @@ STRATEGIES_FILE = "strategies.jsonl"
 LLM_CALLS_FILE = "llm_calls.jsonl"
 # The file describing the run
 RUN_FILE = "run.json"
+# The file holding the run's operator texts, written once
+OPERATOR_TEXTS_FILE = "operator_texts.json"
 
 
 class RunFolder:
@@ -61,6 +64,11 @@ class RunFolder:
         """Write run.json, replacing what it held."""
         text = json.dumps(info, indent=2)
         (self.path / RUN_FILE).write_text(text + "\n", encoding="utf-8")
+
+    def save_operator_texts(self, texts: dict[str, str]) -> None:
+        """Write operator_texts.json: the text of each change size that has one, by name."""
+        text = json.dumps(texts, indent=2)
+        (self.path / OPERATOR_TEXTS_FILE).write_text(text + "\n", encoding="utf-8")
 
     def save_best(self, solution: Solution) -> None:
         """Write the solution's code to best_program, replacing the previous best."""

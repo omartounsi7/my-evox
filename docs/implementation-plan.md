@@ -502,6 +502,25 @@ numbers.
 Both math problems, 30 iterations, the cheap model in both roles. Look in `llm_calls.jsonl`: are diffs
 applied, descriptions kept, retries useful; how long are the prompts; what does a run cost per iteration.
 
+**What it showed.** With `claude-haiku-5-5`, the two runs at once: no failed call; 50 of 60 children
+`ok`, 10 `rejected`, none failed in evaluation; $0.22 in all (about $0.0033 a solution call, less than
+Milestone 1's though the prompts are longer: diffs shorten the replies). An iteration took about 30 s,
+against 39 to 55 s. Circle packing reached 0.998517 (a sum of 2.6311, against Milestone 1's 2.6298);
+MinMaxMinDist reached 1.000016 at iteration 10, then every strategy stalled on it. Diffs applied in 54 of
+60 replies (one to four changes each); of the 6 misses, 2 had the parent's lines with other indentation,
+3 were copied from another solution of the prompt, 1 left lines out. Every failed selection (10) ended
+with a working child at its next attempt, and two of circle packing's records came from retries; 4
+duplicates were rejected without an evaluation. Every reply had a description, but 52 of 60 compared the
+program with another ("still", "this version replaces"). Circle packing's prompts averaged 42,000
+characters (19,000 tokens); the budget shortened 4 of them. The strategy model now reads the score's
+scale right ("sum 2.63109 against the 2.635 target"); generated strategies chose `free` 8 times,
+`refine` 10 and `diverge` 23. It led to these changes:
+- the description rule names the comparing words, and sends what changed outside the description (D38);
+- an error for a SEARCH text not found says whether the parent holds it with other indentation, or
+  another solution of the prompt holds it (D38);
+- a record is a gain above $\tau$ in the strategy score too, as in the stagnation test (D23): gains of
+  $2.2 \times 10^{-16}$ had been scored as records.
+
 ---
 
 ## Phase 3: strategies as designed

@@ -1,28 +1,36 @@
 """The LLM classes: send a prompt to a language model and return its reply, with what it cost.
 
 Every model is reached through the OpenAI-compatible interface that Ollama and most cloud
-providers offer, Anthropic's included. For now a run has one model, which writes both
-solutions and strategies. Its API key, if it needs one, is read from the environment variable
-the problem file names; the rest of the model settings and separate roles arrive in step 2.10.
+providers offer, Anthropic's included. Each of the two roles (D5), solution and strategy, has an
+ensemble of one model or more, as in my-evolve (ME-D31 to ME-D34): each call draws one, in
+proportion to its weight. A model failing too many calls in a row is dropped for the rest of the
+run, the others' weights rescaled; a role left without a model cannot go on (D39).
+
+A model's API key, if it needs one, is read from the environment variable the problem file
+names. OpenAI's reasoning models get their token limit as max_completion_tokens, and a reasoning
+effort if one is set; the others get max_tokens.
 """
 
 import os
+import random
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import openai
 
-from my_evox.problem import LLMSettings
+from my_evox.problem import ModelSettings
 from my_evox.prompt import Prompt
 
-# How long to wait for one reply, in seconds: a long program from a slow model takes minutes
-TIMEOUT_SECONDS = 600
 # Sent as the API key when none is needed: local servers such as Ollama ignore it, but the
 # openai package needs one
 PLACEHOLDER_API_KEY = "no-key-needed"
 # Prices are given in dollars per million tokens
 TOKENS_PER_PRICE_UNIT = 1_000_000
+# The request every model gets before the first iteration, to check that it answers (D39)
+CHECK_PROMPT = Prompt(system="You are a helpful assistant.", user="Reply with the word OK.")
 
 
 @dataclass(frozen=True)
@@ -46,6 +54,10 @@ class LLMError(Exception):
 
 class MissingKeyError(ValueError):
     """Raised when the environment variable that should hold a model's API key is not set."""
+
+
+class NoModelLeft(Exception):
+    """Raised when every model of a role has been dropped after failing too often in a row."""
 
 
 class LLM(ABC):
@@ -73,20 +85,30 @@ class LLM(ABC):
 
 
 class OpenAICompatibleLLM(LLM):
-    """A model reached through the OpenAI-compatible interface, such as a local Ollama server."""
+    """A model reached through the OpenAI-compatible interface, such as Anthropic's."""
 
-    def __init__(self, settings: LLMSettings) -> None:
+    def __init__(self, settings: ModelSettings) -> None:
         """Prepare to talk to the model. Nothing is sent yet.
 
         Raises MissingKeyError if the variable that should hold the model's key is not set.
         """
-        super().__init__(settings.model, settings.price_input, settings.price_output)
-        # The longest reply, in tokens; None leaves it to the server
-        self.max_tokens: int | None = settings.max_tokens
+        super().__init__(settings.name, settings.price_input, settings.price_output)
+        # How to ask this model
+        self.settings: ModelSettings = settings
         # The openai package retries a failed request twice, waiting a little longer each time.
         self.client: openai.OpenAI = openai.OpenAI(
-            base_url=settings.api_base, api_key=api_key(settings), timeout=TIMEOUT_SECONDS
+            base_url=settings.api_base, api_key=api_key(settings), timeout=settings.timeout
         )
+
+    def generation_settings(self) -> dict[str, Any]:
+        """Return the settings sent with every request: the token limit, under the name the
+        model takes, and a reasoning model's effort if one is set."""
+        if not self.settings.reasoning:
+            return {"max_tokens": self.settings.max_tokens}
+        sent: dict[str, Any] = {"max_completion_tokens": self.settings.max_tokens}
+        if self.settings.reasoning_effort is not None:
+            sent["reasoning_effort"] = self.settings.reasoning_effort
+        return sent
 
     def complete(self, prompt: Prompt) -> LLMReply:
         """Send the system and user messages and return the reply, with its tokens and time.
@@ -101,8 +123,7 @@ class OpenAICompatibleLLM(LLM):
                     {"role": "system", "content": prompt.system},
                     {"role": "user", "content": prompt.user},
                 ],
-                # Left out of the request when not set, so that the server's default applies
-                max_tokens=self.max_tokens if self.max_tokens is not None else openai.omit,
+                **self.generation_settings(),
             )
         except openai.OpenAIError as error:
             raise LLMError(f"{self.name}: {type(error).__name__}: {error}") from error
@@ -119,7 +140,62 @@ class OpenAICompatibleLLM(LLM):
         )
 
 
-def api_key(settings: LLMSettings) -> str:
+class Ensemble:
+    """The models of one role, each drawn in proportion to its weight (ME-D31, ME-D34).
+
+    Only the main thread uses it, so its counts need no locking. The run's random generator is
+    passed to draw, so that every draw of the run comes from it (D44).
+    """
+
+    def __init__(
+        self, models: Sequence[LLM], weights: Sequence[float] | None = None, max_failures: int = 3
+    ) -> None:
+        """Gather the models, equally weighted unless weights are given; a model failing
+        max_failures calls in a row will be dropped."""
+        weights = weights if weights is not None else [1.0] * len(models)
+        if len(models) != len(weights) or not models:
+            raise ValueError("an ensemble needs one model or more, and one weight per model")
+        # The models, in the problem file's order
+        self.models: list[LLM] = list(models)
+        # Each model's weight, by name
+        self.weights: dict[str, float] = {
+            model.name: weight for model, weight in zip(models, weights, strict=True)
+        }
+        # The names of the models still in use
+        self.active: list[str] = [model.name for model in models]
+        # Each model's failures since its last success
+        self.failures_in_a_row: dict[str, int] = {model.name: 0 for model in models}
+        # How many failures in a row drop a model
+        self.max_failures: int = max_failures
+
+    @classmethod
+    def from_settings(cls, models: Sequence[ModelSettings], max_failures: int) -> "Ensemble":
+        """Return the ensemble of a role's models. Raises MissingKeyError if a model's key is
+        not in its variable."""
+        llms = [OpenAICompatibleLLM(model) for model in models]
+        return cls(llms, [model.weight for model in models], max_failures)
+
+    def draw(self, rng: random.Random) -> LLM:
+        """Draw one active model, in proportion to the active models' weights: dropping a model
+        thus rescales the others'. Raises NoModelLeft if every model has been dropped."""
+        if not self.active:
+            raise NoModelLeft(f"every model failed {self.max_failures} calls in a row")
+        weights = [self.weights[name] for name in self.active]
+        name = rng.choices(self.active, weights=weights)[0]
+        return next(model for model in self.models if model.name == name)
+
+    def record_success(self, name: str) -> None:
+        """Note that a model replied: its count of failures in a row starts again."""
+        self.failures_in_a_row[name] = 0
+
+    def record_failure(self, name: str) -> None:
+        """Note that a model gave no reply; drop it once it has failed too often in a row."""
+        self.failures_in_a_row[name] += 1
+        if self.failures_in_a_row[name] >= self.max_failures and name in self.active:
+            self.active.remove(name)
+
+
+def api_key(settings: ModelSettings) -> str:
     """Return the model's API key, read from its environment variable, or the placeholder.
 
     Raises MissingKeyError if the problem file names a variable that is not set.
@@ -129,7 +205,7 @@ def api_key(settings: LLMSettings) -> str:
     key = os.environ.get(settings.api_key_env, "")
     if not key:
         raise MissingKeyError(
-            f"the API key of {settings.model} should be in the environment variable "
+            f"the API key of {settings.name} should be in the environment variable "
             f"{settings.api_key_env}, which is not set"
         )
     return key
