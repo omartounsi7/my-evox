@@ -417,9 +417,9 @@ $$
 $g_i > 0$: the child set a record, and $g_i$ is how much it raised the best score. $g_i \le 0$: the child
 landed $|g_i|$ below the best of its moment. Both the score and the stagnation test rest on $g_i$. When
 shown to the strategy model, each $g_i$ is given in score units and as a percentage of the best score.
-- **A record is a gain above $	au$** (D25), in the score as in the stagnation test: a smaller gain is
+- **A record is a gain above $\tau$** (D25), in the score as in the stagnation test: a smaller gain is
   rounding noise between equal solutions.
-  *Why:* in Milestone 2, gains of $2.2 	imes 10^{-16}$ counted as records in the strategy score while
+  *Why:* in Milestone 2, gains of $2.2 \times 10^{-16}$ counted as records in the strategy score while
   the stagnation test ignored them.
 
 ### D24. The strategy score
@@ -500,6 +500,11 @@ share the pool.
   D36), when it leaves its slot.
 - **Strategies that fail their checks are not entries**: they are saved (D41) but never chosen as parent or
   inspiration; one is shown only to the strategy model repairing it (D34).
+- **As built** (step 4.3): an entry is the strategy's line of `strategies.jsonl`, updated and appended
+  after each of its children. The champion's "new best" is a gain above 0, which need not be a record.
+  The vector: the best–median gap as a share of the scores' range; the iterations since the last record
+  and the budget used as shares of the run's iterations; the parents' concentration as the most used
+  parent's share of the children of the last $W$ iterations.
 
 ### D27. The parent strategy
 When a strategy is to be written, the strategy to revise (its parent) is drawn from the archive with
@@ -528,6 +533,14 @@ Up to 2 other strategies are shown besides the parent:
 When no strategy just ended (a slot filled during the sequential start, or a retry after failed
 attempts), both are drawn; fewer are shown when the archive is small. When $K > 1$, the active strategies
 are also shown, in a block of their own (Appendix B).
+- **As built** (step 4.4, and after Milestone 4): ranks are among the entries that may be drawn.
+  Those that set a record rank first, by $J_s$, ties in the order of deployment; those that set none
+  rank after them, the newest first, whatever their $J_s$, which is then only how close their best
+  child came (in Milestone 4, rounding noise of $2.6 \times 10^{-8}$ against 0 made one strategy the
+  parent of all 7 after it). The inspirations' draws keep those ranks' weights. The
+  random built-in standing in for a struck-out strategy is numbered 0, like the initial strategy, and is
+  left out like it. The strategy that just ended is shown with the reason it ended; with $K = 1$ it is
+  always the active one.
 
 ### D29. One candidate per replacement
 The strategy model writes one strategy per replacement, with up to 3 attempts (D34).
@@ -557,6 +570,9 @@ strategies, archive entries) use only that strategy's own children. Each archive
 vector of normalized statistics (the gap between best and median score, the iterations since the last
 record, how concentrated parent choices are, the share of the budget used), for analysis; choosing
 strategies by similar population states, as the paper suggests, may use it later.
+- **As built** (step 4.5): percentiles are interpolated linearly, as numpy's default (skydiscover uses
+  `statistics.quantiles`); the execution trace includes the failed children, with their status; the
+  iterations without improvement are those since the run's last record.
 
 ### D31. The strategy prompt
 Its text is Appendix B; the wording may be improved, the structure is decided.
@@ -591,6 +607,11 @@ Its text is Appendix B; the wording may be improved, the structure is decided.
 
 *Why:* skydiscover shows summaries written by a cheaper LLM instead of the numbers and code (§9.4); text
 written by the framework costs nothing, invents nothing, and can be checked.
+- **As built** (step 4.6): Appendix B's structure. With $K = 1$ the starvation rule and the block of
+  active strategies are left out. The system message also says that a strategy is replaced when its code
+  fails 3 times (D36). Every past strategy, the one to revise and the others, is shown with D31's whole
+  set, so the other past strategies show more than Appendix B's template; the population statistics
+  give the whole population's numbers first, then those of the run's last $K \cdot W$ iterations.
 
 ### D32. Checks before deployment
 In a container like the strategy's worker, in this order, stopping at the first failure:

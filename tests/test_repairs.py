@@ -29,7 +29,7 @@ class RepairTest(ToyRunTest):
 
     def attempts(self) -> list[tuple[int, str, int]]:
         """Return the number, status and attempt of every line of strategies.jsonl."""
-        return [(line["number"], line["status"], line["attempt"]) for line in self.strategy_lines()]
+        return [(line["number"], line["status"], line["attempt"]) for line in self.status_lines()]
 
     def test_a_strategy_fixed_at_its_second_attempt(self) -> None:
         """The repair continues the conversation: the request and the broken reply come first."""
@@ -57,7 +57,7 @@ class RepairTest(ToyRunTest):
         """It has no reply to repair: the same request follows (D39)."""
         model = self.run_with(LLMError("fake-model: down"), strategy_reply(GREEDY_STRATEGY))
         self.assertEqual(model.prompts[0], model.prompts[1])
-        lines = self.strategy_lines()
+        lines = self.status_lines()
         self.assertEqual((lines[1]["status"], lines[1]["error"]), ("rejected", "fake-model: down"))
         self.assertIn((1, "active", 2), self.attempts())
 

@@ -62,3 +62,15 @@ class ToyRunTest(unittest.TestCase):
         """Return the lines of strategies.jsonl, in order."""
         text = (self.output / "strategies.jsonl").read_text(encoding="utf-8")
         return [json.loads(line) for line in text.splitlines()]
+
+    def status_lines(self) -> list[dict[str, Any]]:
+        """Return the lines of strategies.jsonl where a strategy's status changes, in order:
+        each strategy's first line, and each with a status other than its line before. The
+        lines written after each child, which only update a strategy's scores, are left out."""
+        status_of: dict[str, str] = {}
+        changes = []
+        for line in self.strategy_lines():
+            if status_of.get(line["id"]) != line["status"]:
+                changes.append(line)
+            status_of[line["id"]] = line["status"]
+        return changes

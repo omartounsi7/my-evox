@@ -46,6 +46,49 @@ def solution_with_score(score: float | None, iteration: int = 1) -> Solution:
     )
 
 
+def made_solution(
+    score: float | None,
+    iteration: int,
+    parent: Solution | None,
+    strategy: str | None,
+    change: str | None,
+    inspirations: Sequence[Solution] = (),
+    status: Status = Status.FAILED,
+    description: str | None = None,
+) -> Solution:
+    """Return a solution of a made-up population with this score, or, if None, this status."""
+    result = Result.ok(score) if score is not None else Result.failure(status, "broken")
+    return Solution(
+        new_id(),
+        "code",
+        result,
+        parent.id if parent else None,
+        iteration,
+        strategy,
+        change,
+        description=description,
+        inspiration_ids=tuple(other.id for other in inspirations),
+    )
+
+
+def made_up_population() -> list[Solution]:
+    """Return a made-up run of 5 iterations, after the initial program's 0.1. Strategy s1
+    makes a record (0.5), a near miss (0.45) and a failed child; strategy s2 a new best too
+    small for a record (0.503 over 0.5, tau being 0.005) and a rejected child."""
+    initial = made_solution(0.1, 0, None, None, None, description="The initial program.")
+    a = made_solution(0.5, 1, initial, "s1", "free", description="Return 5.")
+    b = made_solution(0.45, 2, a, "s1", "refine", [initial], description="Return 4.5.")
+    c = made_solution(None, 3, a, "s1", "refine")
+    d = made_solution(0.503, 4, a, "s2", "diverge", [b], description="Return 5.03.")
+    e = made_solution(None, 5, d, "s2", "free", status=Status.REJECTED)
+    return [initial, a, b, c, d, e]
+
+
+def default_tau(best: float) -> float:
+    """D25's default tau: 1% of the best score's size, at least 1e-6."""
+    return max(0.01 * abs(best), 1e-6)
+
+
 # The facts of a view for the tests that do not look at them: the first iteration of ten, and a
 # strategy just deployed with W = 2
 RUN_FACTS = RunFacts(

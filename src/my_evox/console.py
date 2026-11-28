@@ -71,9 +71,14 @@ def same_parent_line(strategy_number: int, calls: int) -> str:
     return f"strategy {strategy_number} picked the same parent in all {calls} calls of its trial"
 
 
-def struck_out_line(strategy_number: int, strikes: int) -> str:
-    """Return the line printed when the active strategy is retired for its strikes (D36)."""
-    return f"strategy {strategy_number} struck out after {strikes} strikes; writing a new strategy"
+def struck_out_line(strategy_number: int, strikes: int, too_late: bool) -> str:
+    """Return the line printed when the active strategy is retired for its strikes (D36):
+    replaced by a new strategy, or by the random built-in when too few iterations remain."""
+    if too_late:
+        then = "too few iterations remain for a new strategy: the random built-in stands in"
+    else:
+        then = "writing a new strategy"
+    return f"strategy {strategy_number} struck out after {strikes} strikes; {then}"
 
 
 def stand_in_line(strategy_number: int) -> str:

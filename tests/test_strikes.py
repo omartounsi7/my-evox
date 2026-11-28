@@ -90,7 +90,7 @@ class StrikeTest(ToyRunTest):
         failing = failing_strategy("raise RuntimeError('no')")
         store = self.run_with(failing, 6, GREEDY_STRATEGY)
         self.assertIn("strategy 1 struck out after 3 strikes", self.console.getvalue())
-        retired = [line for line in self.strategy_lines() if line["status"] == "retired"]
+        retired = [line for line in self.status_lines() if line["status"] == "retired"]
         self.assertEqual(
             [(line["number"], line["reason"]) for line in retired],
             [
@@ -106,9 +106,25 @@ class StrikeTest(ToyRunTest):
         failing = failing_strategy("raise RuntimeError('no')")
         self.run_with(failing, 6, *["class Nothing:\n    pass\n"] * 3)
         self.assertIn("the random built-in stands in for strategy 1", self.console.getvalue())
-        lines = self.strategy_lines()
+        lines = self.status_lines()
         self.assertEqual((lines[-1]["number"], lines[-1]["status"]), (0, "active"))
         self.assertNotEqual(lines[-1]["id"], lines[0]["id"])
+
+    def test_striking_out_near_the_end_brings_the_random_built_in_without_a_new_strategy(
+        self,
+    ) -> None:
+        """With a warm-up of 3: strategy 1 is written after iteration 2 of 7, strikes out after
+        iteration 5, with 2 iterations left, too few for a new strategy (D25)."""
+        toy = toy_problem()
+        settings = replace(toy.strategies, warm_up=3)
+        problem = replace(toy, strategies=settings)
+        failing = failing_strategy("raise RuntimeError('no')")
+        strategy_model = FakeLLM([strategy_reply(failing)])
+        self.run_toy(FakeLLM(STAGNATING + records(5)), 7, strategy_model, problem)
+        self.assertIn("too few iterations remain for a new strategy", self.console.getvalue())
+        self.assertEqual(len(strategy_model.prompts), 1)
+        last = self.status_lines()[-1]
+        self.assertEqual((last["number"], last["status"]), (0, "active"))
 
     def test_failed_calls_and_failed_children_are_never_strikes(self) -> None:
         """Only the strategy's own errors count (D36)."""

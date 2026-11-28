@@ -222,6 +222,27 @@ class StrategyRecord:
     strikes: int = 0
     # Which attempt at its number it is: 1, or 2 and 3 for repairs (D34)
     attempt: int = 1
+    # The ids of the strategy it revises and of its inspirations (D27, D28); None and none for
+    # a built-in
+    parent_id: str | None = None
+    inspiration_ids: tuple[str, ...] = ()
+    # The line of llm_calls.jsonl, counted from 1, holding the call that wrote it; None for a
+    # built-in
+    call: int | None = None
+    # Its deployment: the first iteration it chose, and the last so far; None until deployed
+    first_iteration: int | None = None
+    last_iteration: int | None = None
+    # Each child's signal, in order (D41): its id, its gain (None if it failed) and whether it
+    # set a record
+    children: tuple[dict[str, Any], ...] = ()
+    # Its champion (D26): the best of its own children, even below the run's best: its id, its
+    # score and whether it set a new best for the run; None while none of its children works
+    champion: dict[str, Any] | None = None
+    # Its score after each of its children: (the child's iteration, J) (D26)
+    score_history: tuple[tuple[int, float | None], ...] = ()
+    # D30's vector of statistics when it was deployed, and now; None until deployed
+    start_state: dict[str, float] | None = None
+    end_state: dict[str, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return the record as plain JSON values: one line of strategies.jsonl."""
@@ -234,11 +255,57 @@ class StrategyRecord:
             "reason": self.reason,
             "strikes": self.strikes,
             "attempt": self.attempt,
+            "parent_id": self.parent_id,
+            "inspiration_ids": list(self.inspiration_ids),
+            "call": self.call,
+            "first_iteration": self.first_iteration,
+            "last_iteration": self.last_iteration,
+            "champion": self.champion,
+            "start_state": self.start_state,
+            "end_state": self.end_state,
+            "score_history": [list(point) for point in self.score_history],
+            "children": list(self.children),
             "direction": self.direction,
             "analysis": self.analysis,
             # Last, so that the short fields stay readable at the start of each line
             "code": self.code,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "StrategyRecord":
+        """Rebuild a record from what to_dict wrote. Raises ValueError if a key is missing."""
+        try:
+            return cls(
+                **{key: data[key] for key in PLAIN_STRATEGY_KEYS},
+                inspiration_ids=tuple(data["inspiration_ids"]),
+                score_history=tuple((point[0], point[1]) for point in data["score_history"]),
+                children=tuple(data["children"]),
+            )
+        except KeyError as error:
+            raise ValueError(f"a saved strategy lacks the key {error}") from None
+
+
+# The keys of a strategy's line read back as they are
+PLAIN_STRATEGY_KEYS = (
+    "id",
+    "number",
+    "status",
+    "code",
+    "direction",
+    "analysis",
+    "score",
+    "error",
+    "reason",
+    "strikes",
+    "attempt",
+    "parent_id",
+    "call",
+    "first_iteration",
+    "last_iteration",
+    "champion",
+    "start_state",
+    "end_state",
+)
 
 
 @dataclass(frozen=True)

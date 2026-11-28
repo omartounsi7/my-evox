@@ -4,7 +4,9 @@ This test grows with every step of the plan.
 """
 
 import json
+import math
 import random
+import re
 import unittest
 from dataclasses import replace
 
@@ -15,7 +17,7 @@ from my_evox.llm import Ensemble, LLMError
 from my_evox.loop import TRIAL_SELECTS, RunError
 from my_evox.problem import Problem
 from my_evox.records import Solution, Status
-from my_evox.replies import find_code_block
+from my_evox.run_folder import load_strategies
 from my_evox.strategies import random_strategy_code
 from my_evox.strategy_loader import load_strategy, replay_and_check
 
@@ -182,7 +184,7 @@ class LoopTest(ToyRunTest):
         initial, child = store.all()
         self.assertEqual(child.parent_id, initial.id)
         self.assertEqual(child.change, "free")
-        self.assertEqual(child.strategy_id, self.strategy_lines()[0]["id"])
+        self.assertEqual(child.strategy_id, self.status_lines()[0]["id"])
         self.assertIsNone(initial.strategy_id)
 
     def test_the_first_prompt_shows_the_initial_program(self) -> None:
@@ -215,9 +217,10 @@ class LoopTest(ToyRunTest):
         self.assertIn("iteration 2/2: failed: ValueError: no answer", self.console.getvalue())
 
     def test_the_console_shows_the_strategy_and_its_score(self) -> None:
-        """The record of BETTER (0.5 over 0.1) is the strategy's score, J = 0.4."""
+        """The record of BETTER (0.5 over 0.1), the strategy's only child: J = w(0.1) * 0.4,
+        with w(0.1) = 1 + ln 1.1 (D24)."""
         self.run_toy(FakeLLM([BETTER]), iterations=1)
-        expected = "score 0.500000; best 0.500000; strategy 0, J = 0.400000"
+        expected = "score 0.500000; best 0.500000; strategy 0, J = 0.438124"
         self.assertIn(expected, self.console.getvalue())
 
     def test_a_stagnated_strategy_is_replaced_and_its_direction_reaches_the_prompts(self) -> None:
@@ -229,7 +232,9 @@ class LoopTest(ToyRunTest):
         # The strategy model saw the random strategy's code, which runs as it stands when copied
         shown = strategy_model.prompts[0].user
         self.assertIn(random_strategy_code().rstrip(), shown)
-        current_code = find_code_block(shown.split("# Current strategy", 1)[1]) or ""
+        # The strategy's code follows its champion's
+        revised = shown.split("# Strategy to revise", 1)[1].split("# Task")[0]
+        current_code = re.findall(r"```python\n(.*?)```", revised, re.DOTALL)[-1]
         copied = load_strategy(current_code, random.Random(1))
         replay_and_check(copied, store, view_of(store))
         prompts = [prompt.user for prompt in solution_model.prompts]
@@ -238,14 +243,56 @@ class LoopTest(ToyRunTest):
         # The greedy strategy chose the best solution, and asked for a refinement
         better, last = store.all()[1], store.all()[4]
         self.assertEqual((last.parent_id, last.change), (better.id, "refine"))
-        lines = self.strategy_lines()
+        lines = self.status_lines()
         statuses = [(line["number"], line["status"]) for line in lines]
-        self.assertEqual(statuses, [(0, "active"), (0, "retired"), (1, "active"), (1, "active")])
-        self.assertAlmostEqual(lines[1]["score"], 0.4)
+        self.assertEqual(statuses, [(0, "active"), (0, "retired"), (1, "active")])
+        # The random strategy's record of 0.4, from a best of 0.1, over its three children
+        self.assertAlmostEqual(lines[1]["score"], (1 + math.log(1.1)) * 0.4 / math.sqrt(3))
         self.assertEqual(lines[2]["direction"], "Return larger numbers.")
         self.assertEqual(last.strategy_id, lines[2]["id"])
-        # Its final line carries its score: 0.7 over 0.5
-        self.assertAlmostEqual(lines[3]["score"], 0.2)
+        # Its last line carries its score: 0.7 over 0.5, its one child, deployed at a best of 0.5
+        self.assertAlmostEqual(self.strategy_lines()[-1]["score"], (1 + math.log(1.5)) * 0.2)
+
+    def test_each_deployed_strategy_is_an_entry_with_its_champion_and_deployment(self) -> None:
+        """The same run: the random strategy chose iterations 1 to 3, its champion the record of
+        0.5; the greedy strategy chose iteration 4, written by the run's sixth call."""
+        solution_model = FakeLLM([BETTER, RAISES, RAISES, EVEN_BETTER])
+        strategy_model = FakeLLM([strategy_reply(GREEDY_STRATEGY)])
+        store = self.run_toy(solution_model, iterations=4, strategy_model=strategy_model)
+        random_entry, greedy_entry = load_strategies(self.output)
+        better = store.all()[1]
+        self.assertEqual((random_entry.status, random_entry.reason), ("retired", "stagnated"))
+        self.assertEqual(random_entry.champion, {"id": better.id, "score": 0.5, "new_best": True})
+        self.assertEqual([child["record"] for child in random_entry.children], [True, False, False])
+        self.assertEqual([point[0] for point in random_entry.score_history], [1, 2, 3])
+        spans = [
+            (entry.first_iteration, entry.last_iteration) for entry in load_strategies(self.output)
+        ]
+        self.assertEqual(spans, [(1, 3), (4, 4)])
+        assert random_entry.start_state and random_entry.end_state
+        self.assertEqual(random_entry.start_state["budget_used"], 0.0)
+        self.assertEqual(random_entry.end_state["budget_used"], 0.75)
+        # Two test requests and three solution calls, then the strategy model's reply
+        calls = (self.output / "llm_calls.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual((random_entry.call, greedy_entry.call), (None, 6))
+        self.assertEqual(json.loads(calls[5])["strategy"], 1)
+        copies = self.output / "strategies"
+        self.assertEqual((copies / "strategy_0000.py").read_text("utf-8"), random_strategy_code())
+        self.assertEqual((copies / "strategy_0001.py").read_text("utf-8"), greedy_entry.code)
+
+    def test_the_first_strategy_revises_the_initial_one_shown_as_it_ended(self) -> None:
+        """D27: the initial strategy is the parent of the first strategy written, and the only
+        entry; no other strategy is shown."""
+        solution_model = FakeLLM([BETTER, RAISES, RAISES, EVEN_BETTER])
+        strategy_model = FakeLLM([strategy_reply(GREEDY_STRATEGY)])
+        self.run_toy(solution_model, iterations=4, strategy_model=strategy_model)
+        random_entry, greedy_entry = load_strategies(self.output)
+        self.assertEqual(
+            (greedy_entry.parent_id, greedy_entry.inspiration_ids), (random_entry.id, ())
+        )
+        shown = strategy_model.prompts[0].user
+        self.assertIn("; iterations: 3; ended: stagnated\n", shown)
+        self.assertNotIn("# Other past strategies", shown)
 
     def test_a_broken_strategy_is_dropped_and_the_old_one_keeps_running(self) -> None:
         """Strategy 1 defines no EvolvedSearchStrategy, in its three attempts: the random
@@ -255,10 +302,10 @@ class LoopTest(ToyRunTest):
         broken = strategy_reply("class Nothing:\n    pass\n")
         strategy_model = FakeLLM([broken] * 3 + [strategy_reply(GREEDY_STRATEGY)])
         store = self.run_toy(solution_model, iterations=5, strategy_model=strategy_model)
-        lines = self.strategy_lines()
+        lines = self.status_lines()
         statuses = [(line["number"], line["status"]) for line in lines]
         rejected = [(1, "rejected")] * 3
-        expected = [(0, "active"), *rejected, (0, "retired"), (2, "active"), (2, "active")]
+        expected = [(0, "active"), *rejected, (0, "retired"), (2, "active")]
         self.assertEqual(statuses, expected)
         self.assertIn("no class named EvolvedSearchStrategy", lines[1]["error"])
         self.assertIn("strategy 0 keeps running", self.console.getvalue())
@@ -365,7 +412,7 @@ class LoopTest(ToyRunTest):
         solution_model = FakeLLM([RAISES] * 3)
         strategy_model = FakeLLM([LLMError("fake-model: down")] * 3)
         self.run_toy(solution_model, iterations=3, strategy_model=strategy_model)
-        rejected = self.strategy_lines()[1]
+        rejected = self.status_lines()[1]
         self.assertEqual((rejected["status"], rejected["code"]), ("rejected", None))
         self.assertEqual(rejected["error"], "fake-model: down")
 
@@ -377,7 +424,7 @@ class LoopTest(ToyRunTest):
         store = self.run_toy(solution_model, iterations=3, strategy_model=strategy_model)
         expected = "strategy 1 failed: select raised RuntimeError: too tired"
         self.assertIn(expected, self.console.getvalue())
-        self.assertEqual(store.all()[3].strategy_id, self.strategy_lines()[2]["id"])
+        self.assertEqual(store.all()[3].strategy_id, self.status_lines()[2]["id"])
 
     def test_the_view_carries_the_runs_and_the_strategys_facts(self) -> None:
         """After its trial, the strategy reports what it sees before iteration 3: one iteration
@@ -409,10 +456,20 @@ class LoopTest(ToyRunTest):
         solution_model = FakeLLM([RAISES, toy_reply("raise ValueError('none either')"), BETTER])
         strategy_model = FakeLLM([strategy_reply(GREEDY_STRATEGY)])
         self.run_toy(solution_model, 3, strategy_model=strategy_model, problem=problem)
-        first = self.strategy_lines()[0]
+        first = self.status_lines()[0]
         self.assertEqual(first["number"], 0)
         self.assertIn("The weighted strategy", first["code"])
         self.assertIn("The weighted strategy", strategy_model.prompts[0].user)
+
+    def test_no_strategy_is_written_when_fewer_iterations_remain_than_its_warm_up(self) -> None:
+        """D25: with a warm-up of 2, the stagnation after iteration 2 of 3 asks nothing of the
+        strategy model, whose fake has no reply; the random strategy runs to the end."""
+        toy = toy_problem()
+        problem = replace(toy, strategies=replace(toy.strategies, warm_up=2))
+        solution_model = FakeLLM([RAISES, toy_reply("raise ValueError('again')"), BETTER])
+        store = self.run_toy(solution_model, iterations=3, problem=problem)
+        self.assertNotIn("stagnated", self.console.getvalue())
+        self.assertEqual(len(store.all()), 4)
 
     def test_no_strategy_is_written_after_the_last_iteration(self) -> None:
         """Stagnation at the last iteration asks nothing of the strategy model."""

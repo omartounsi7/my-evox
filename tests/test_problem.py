@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from my_evox.problem import Problem, ProblemError
+from my_evox.problem import Problem, ProblemError, StrategySettings, resolved
 
 TOY = Path(__file__).parent / "toy"
 CIRCLE_PACKING = Path(__file__).parent.parent / "problems" / "circle_packing"
@@ -25,7 +25,7 @@ evaluation:
   timeout: 20
 strategies:
   window: 3
-  threshold: 0.5
+  tau_relative: 0.5
 """
 
 
@@ -48,7 +48,7 @@ class ProblemTest(unittest.TestCase):
         self.assertEqual(problem.llm.strategy[0].name, "fake-strategist")
         self.assertEqual(problem.evaluator_script, TOY / "evaluator" / "evaluator.py")
         self.assertEqual(problem.strategies.window, 3)
-        self.assertEqual(problem.strategies.threshold, 0.5)
+        self.assertEqual(problem.strategies.tau_relative, 0.5)
 
     def test_the_problems_files_load(self) -> None:
         """The toy problem, circle packing and MinMaxMinDist, as committed, are valid."""
@@ -183,16 +183,47 @@ class ProblemTest(unittest.TestCase):
         settings = self.load_text(VALID_FILE).strategies
         limits = (settings.select_timeout, settings.observe_timeout, settings.replay_timeout)
         self.assertEqual(limits, (5.0, 1.0, 60.0))
-        text = VALID_FILE.replace("  threshold: 0.5\n", "  threshold: 0.5\n  select_timeout: 2\n")
+        text = VALID_FILE.replace(
+            "  tau_relative: 0.5\n", "  tau_relative: 0.5\n  select_timeout: 2\n"
+        )
         self.assertEqual(self.load_text(text).strategies.select_timeout, 2.0)
         with self.assertRaisesRegex(ProblemError, "'observe_timeout' in the strategies section"):
             self.load_text(text.replace("select_timeout: 2", "observe_timeout: 0"))
 
+    def test_w_is_10_percent_of_the_iterations_and_the_warm_up_w_unless_set(self) -> None:
+        """D25, D20: resolved for the run's length."""
+        default = StrategySettings()
+        self.assertEqual((resolved(default, 50).window, resolved(default, 50).warm_up), (5, 5))
+        self.assertEqual(resolved(default, 4).window, 1)
+        set_ones = resolved(StrategySettings(window=3, warm_up=1), 50)
+        self.assertEqual((set_ones.window, set_ones.warm_up), (3, 1))
+        self.assertEqual(resolved(StrategySettings(window=3), 50).warm_up, 3)
+
+    def test_the_rank_temperature_is_1_unless_set_and_above_0(self) -> None:
+        """D27's T."""
+        self.assertEqual(self.load_text(VALID_FILE).strategies.rank_temperature, 1.0)
+        text = VALID_FILE.replace(
+            "  tau_relative: 0.5\n", "  tau_relative: 0.5\n  rank_temperature: 2.5\n"
+        )
+        self.assertEqual(self.load_text(text).strategies.rank_temperature, 2.5)
+        with self.assertRaisesRegex(ProblemError, "'rank_temperature' in the strategies"):
+            self.load_text(text.replace("rank_temperature: 2.5", "rank_temperature: 0"))
+
+    def test_score_clipping_is_off_unless_set(self) -> None:
+        """D24: true gives skydiscover's score, for D4's ablation."""
+        self.assertFalse(self.load_text(VALID_FILE).strategies.score_clipping)
+        text = VALID_FILE.replace(
+            "  tau_relative: 0.5\n", "  tau_relative: 0.5\n  score_clipping: true\n"
+        )
+        self.assertTrue(self.load_text(text).strategies.score_clipping)
+        with self.assertRaisesRegex(ProblemError, "'score_clipping' .* must be true or false"):
+            self.load_text(text.replace("score_clipping: true", "score_clipping: 1"))
+
     def test_the_initial_strategy_is_random_unless_set_to_weighted(self) -> None:
         """D17: the paper's random strategy, or my-evolve's parent rule."""
         self.assertEqual(self.load_text(VALID_FILE).strategies.initial_strategy, "random")
-        line = "  threshold: 0.5\n  initial_strategy: weighted\n"
-        text = VALID_FILE.replace("  threshold: 0.5\n", line)
+        line = "  tau_relative: 0.5\n  initial_strategy: weighted\n"
+        text = VALID_FILE.replace("  tau_relative: 0.5\n", line)
         self.assertEqual(self.load_text(text).strategies.initial_strategy, "weighted")
         with self.assertRaisesRegex(ProblemError, "must be random or weighted, got 'greedy'"):
             self.load_text(text.replace("weighted", "greedy"))
@@ -234,13 +265,15 @@ class ProblemTest(unittest.TestCase):
                 with self.assertRaisesRegex(ProblemError, "'window' in the strategies section"):
                     self.load_text(VALID_FILE.replace("window: 3", f"window: {value}"))
 
-    def test_the_threshold_is_a_number_of_zero_or_more(self) -> None:
+    def test_the_taus_are_numbers_of_zero_or_more(self) -> None:
         for value in ("-0.1", ".nan", "none"):
             with self.subTest(value=value):
-                with self.assertRaisesRegex(ProblemError, "'threshold' in the strategies"):
-                    self.load_text(VALID_FILE.replace("threshold: 0.5", f"threshold: {value}"))
-        problem = self.load_text(VALID_FILE.replace("threshold: 0.5", "threshold: 0"))
-        self.assertEqual(problem.strategies.threshold, 0.0)
+                with self.assertRaisesRegex(ProblemError, "'tau_relative' in the strategies"):
+                    self.load_text(
+                        VALID_FILE.replace("tau_relative: 0.5", f"tau_relative: {value}")
+                    )
+        problem = self.load_text(VALID_FILE.replace("tau_relative: 0.5", "tau_floor: 0"))
+        self.assertEqual(problem.strategies.tau_floor, 0.0)
 
     def test_a_section_must_be_a_mapping(self) -> None:
         with self.assertRaisesRegex(ProblemError, "the problem file must be a mapping"):

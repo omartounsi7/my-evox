@@ -1,9 +1,9 @@
-"""Tests of the run's records: Result and Solution."""
+"""Tests of the run's records: Result, Solution and StrategyRecord."""
 
 import json
 import unittest
 
-from my_evox.records import Result, Solution, Status, format_score, new_id
+from my_evox.records import Result, Solution, Status, StrategyRecord, format_score, new_id
 
 
 def child_solution() -> Solution:
@@ -67,6 +67,40 @@ class SolutionTest(unittest.TestCase):
 
     def test_ids_are_unique(self) -> None:
         self.assertNotEqual(new_id(), new_id())
+
+
+class StrategyRecordTest(unittest.TestCase):
+    def test_round_trip_through_json_with_every_field_set(self) -> None:
+        record = StrategyRecord(
+            id=new_id(),
+            number=2,
+            status="retired",
+            code="class EvolvedSearchStrategy: ...\n",
+            direction="Explore.",
+            analysis="It stagnated.",
+            score=0.25,
+            reason="stagnated",
+            strikes=1,
+            attempt=2,
+            parent_id=new_id(),
+            inspiration_ids=(new_id(), new_id()),
+            call=7,
+            first_iteration=4,
+            last_iteration=9,
+            children=({"id": new_id(), "gain": None, "record": False},),
+            champion={"id": new_id(), "score": 0.5, "new_best": False},
+            score_history=((4, None), (5, 0.25)),
+            start_state={"budget_used": 0.1},
+            end_state={"budget_used": 0.2},
+        )
+        line = json.dumps(record.to_dict())
+        self.assertEqual(StrategyRecord.from_dict(json.loads(line)), record)
+
+    def test_a_missing_key_is_named(self) -> None:
+        data = StrategyRecord(new_id(), 0, "active", "code", None, None).to_dict()
+        del data["champion"]
+        with self.assertRaisesRegex(ValueError, "champion"):
+            StrategyRecord.from_dict(data)
 
 
 class FormatScoreTest(unittest.TestCase):

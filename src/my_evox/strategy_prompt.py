@@ -1,24 +1,34 @@
-"""The strategy prompt, in its basic form: what the strategy model is asked after a stagnation.
+"""The strategy prompt of Appendix B: what the strategy model is asked when a strategy ends.
 
-The system message, the same for the whole run, says what a strategy is, the run's texts of the
-three change sizes (D13: the direction never says how far to move), the interface of the class
-EvolvedSearchStrategy, the constraints and the reply format (Appendix B's, shortened).
-The user message gives the problem's description; the best scores so far, with the best
-solution's results (the evaluator's metrics and artifacts, which say what a score means); and
-the current strategy: its direction, its score and its code. Appendix B's full prompt, with the
-archive of past strategies and the population statistics, arrives in steps 4.3 to 4.6.
+The system message, the same for the whole run (D31), says what a strategy is; how the search
+works: the replacement rules, what the solution LLM sees, and the run's texts of the three
+change sizes (D13: the direction never says how far to move); how strategies are scored (J,
+D24, in words); what to write, with the interface of the class EvolvedSearchStrategy; the
+constraints; and the reply format. With K = 1, it leaves out the starvation rule, which never
+fires before stagnation (D25).
+
+The user message, new for each strategy, gives in this order: the problem's description; the
+run so far (its records, and its solutions by status); the population statistics (D30); the 5
+best solutions, by score, description and results, without code; the strategy to revise (D27),
+with its champion's code; the other past strategies (D28); the task. Each strategy is shown with
+its direction, score, how it ended, records and near misses, outcomes per change size, champion
+and deployment, all from its own children, and its code. With K = 1 there is no block of other
+active strategies.
 """
 
+from dataclasses import dataclass
+
 from my_evox.operators import OperatorTexts
-from my_evox.problem import StrategySettings
+from my_evox.problem import Problem, StrategySettings
 from my_evox.prompt import Prompt
 from my_evox.records import StrategyRecord, format_score
-from my_evox.solution_prompt import results_text
+from my_evox.solution_prompt import code_block, results_text
+from my_evox.statistics import Population
 from my_evox.store import Store
-from my_evox.strategies import MAX_INSPIRATIONS
+from my_evox.strategies import MAX_INSPIRATIONS, MAX_STRIKES
 
-# How many of the best scores the user message lists
-SHOWN_SCORES = 5
+# How many of the best solutions the user message shows (D31)
+SHOWN_SOLUTIONS = 5
 
 SYSTEM_MESSAGE = """\
 You design search strategies for an evolutionary system that improves solutions to a problem.
@@ -28,15 +38,17 @@ for. It also gives the solution LLM one direction: what the search should pursue
 strategy is active.
 
 # How the search works
-- Each iteration, the strategy picks a parent, inspirations and a change size; the solution
-  LLM writes one child from them; the child is evaluated and stored.
-- The solution LLM sees your direction, the inspirations with their scores, results and code,
-  the parent, then the text of the change size you chose. It never sees your code.
-- A strategy is replaced when none of its last {window} children sets a record: a new best
-  score, above the best before it by more than {threshold:g}.
-
-# The change sizes
-The text the solution LLM sees for each change size:
+- Each iteration, the active strategy picks a parent, inspirations and a change size; the
+  solution LLM writes one child from them; the child is evaluated and stored.
+- One strategy is active at a time, and every solution of the run is in one pool.
+- A new strategy is judged once it has {window} children. It is replaced when none of its last
+  {window} children sets a record: a new best score, above the best before it by more than
+  {tau_percent:g}% of that best score's size (and by more than {tau_floor:g}). A new best by
+  less is not a record. It is replaced too when its code fails {max_strikes} times while it
+  runs.
+- The solution LLM sees, in this order: your direction, the inspirations with their scores,
+  results and code, the parent, and the change size. It never sees your code.
+- The change size is one of these texts, chosen by your code at each iteration:
 ## free
 {free_text}
 ## refine
@@ -44,12 +56,21 @@ The text the solution LLM sees for each change size:
 ## diverge
 {diverge_text}
 
+# How strategies are scored
+Your score is the sum of the gains of the records your children set, each gain measured
+against the run's best score at the moment the child was made. If you set no record, it is
+the gain of your best child instead: negative or near 0, how close you came. It is weighted
+by the best score b when you started, by 1 + ln(1 + max(0, b)), and divided by the square root
+of your number of iterations.
+
 # What you write
-1. A short analysis of the run: what has worked, what has not, what could work.
-2. One direction for the solution LLM, in at most {direction_cap} characters: what to pursue.
-   General enough that children of different parents still differ; concrete enough to act on.
-   It must not contradict the problem. It never says how far to move from the parent (keep
-   the structure, rewrite it): the change size says that.
+1. A short analysis of the run: what has worked, what has not, what could work. Claim only
+   what the numbers shown support. End it with how your direction differs from the direction
+   of the strategy you revise, and why.
+2. One direction for the solution LLM: what to pursue, in at most {direction_cap} characters.
+   General enough that children made from different parents still differ; concrete enough to
+   act on. It must not contradict the problem's rules. It never says how far to move from the
+   parent (keep the structure, rewrite it): the change size says that.
 3. The class EvolvedSearchStrategy, which serves your direction, with three methods:
    - __init__(self, rng): rng is a random.Random of your own; make every random draw with it.
    - observe(self, child): called after every child is stored, in order; update your own
@@ -71,15 +92,15 @@ The text the solution LLM sees for each change size:
      - view.strategy, yours: iterations (your children so far), in_warm_up, records,
        children_until_retired (how many more of your children without a record retire you).
    Selection, SearchStrategy, SolutionInView, View, MAX_INSPIRATIONS, CHANGE_SIZES and the
-   random module are already defined, as in the current strategy's code; import anything else
+   random module are already defined, as in the strategies' code shown; import anything else
    you use.
 
 # Constraints
-- Imports from Python's standard library only; no files, no network, no LLM calls.
-- At most {max_code_chars} characters of code.
+- No LLM calls, no file or network access, imports from Python's standard library only; at
+  most {max_code_chars} characters of code.
 - select() must return within {select_seconds:g} s, observe() within {observe_seconds:g} s.
-- Never choose a failed solution; avoid always picking the same parent.
-- Keep it simple: the population is small.
+  Never choose a failed solution as parent or inspiration.
+- Avoid always picking the same parent; keep it simple: the population is small.
 
 # Reply format
 <ANALYSIS>
@@ -92,9 +113,28 @@ The text the solution LLM sees for each change size:
 the complete class
 ```"""
 
+# The user message's last section
+TASK = "# Task\nAnalyse the run, then write a new direction and the class that serves it."
 
 # What the strategy model is told when its strategy fails its checks (D34, Appendix B)
 REPAIR_MESSAGE = "Your strategy failed: {error}. Reply again in the same format."
+
+
+@dataclass(frozen=True)
+class RunSoFar:
+    """The run, as the user message shows it."""
+
+    # Every solution of the run
+    store: Store
+    # The same solutions, with their ranks, gains and records
+    population: Population
+    # The iteration just completed, and the run's iterations in all
+    iteration: int
+    iterations: int
+    # K * W: the run's last iterations the statistics describe (D30)
+    window: int
+    # Each deployed strategy's number, by its id
+    numbers: dict[str, int]
 
 
 def repair_message(error: str) -> str:
@@ -105,34 +145,35 @@ def repair_message(error: str) -> str:
 
 def build(
     system: str,
-    problem_description: str,
-    store: Store,
-    iteration: int,
-    iterations: int,
-    current: StrategyRecord,
-    current_score: float | None,
-    max_result_chars: int,
+    problem: Problem,
+    run: RunSoFar,
+    parent: StrategyRecord,
+    others: list[StrategyRecord],
 ) -> Prompt:
-    """Return the prompt asking for a strategy to replace current, whose score is current_score.
+    """Return the prompt asking for a new strategy, revising parent, others shown besides.
 
-    system is the run's system message (system_message). Each of the best solution's results
-    is cut to max_result_chars.
+    system is the run's system message (system_message).
     """
     sections = [
-        f"# Problem\n{problem_description.strip()}\nHigher scores are better.",
-        run_section(store, iteration, iterations, max_result_chars),
-        current_strategy_section(current, current_score),
-        "# Task\nAnalyse the run, then write a new direction and the class that serves it.",
+        f"# Problem\n{problem.description.strip()}\nHigher scores are better.",
+        run_section(run),
+        statistics_section(run),
+        best_solutions_section(run.store, problem.prompt.max_result_chars),
+        revised_strategy_section(parent, run, problem.language),
+        past_strategies_section(others, run),
+        TASK,
     ]
-    return Prompt(system=system, user="\n\n".join(sections))
+    return Prompt(system=system, user="\n\n".join(section for section in sections if section))
 
 
 def system_message(settings: StrategySettings, operator_texts: OperatorTexts) -> str:
     """Return the system message, the same for every strategy of a run: it shows the run's
-    texts of the three change sizes, and the strategies' limits."""
+    replacement rules, its texts of the three change sizes, and the strategies' limits."""
     return SYSTEM_MESSAGE.format(
         window=settings.window,
-        threshold=settings.threshold,
+        tau_percent=100 * settings.tau_relative,
+        tau_floor=settings.tau_floor,
+        max_strikes=MAX_STRIKES,
         direction_cap=settings.direction_cap,
         max_code_chars=settings.strategy_max_chars,
         select_seconds=settings.select_timeout,
@@ -144,33 +185,97 @@ def system_message(settings: StrategySettings, operator_texts: OperatorTexts) ->
     )
 
 
-def run_section(store: Store, iteration: int, iterations: int, max_result_chars: int) -> str:
-    """Return the section on the run so far: where it is, the counts by status, the best scores,
-    and the best solution's results (left out when it has none)."""
+def run_section(run: RunSoFar) -> str:
+    """Return the section on the run so far: where it is, its records, and its solutions by
+    status."""
+    store = run.store
     counts = ", ".join(
         f"{count} {status.value}" for status, count in store.counts_by_status().items()
     )
-    scores = sorted((solution.score or 0.0 for solution in store.working()), reverse=True)
-    best_scores = ", ".join(format_score(score) for score in scores[:SHOWN_SCORES])
-    section = (
-        f"# The run so far\n"
-        f"Iteration {iteration} of {iterations}. Best score: {format_score(store.best_score())}.\n"
-        f"Solutions: {len(store.all())} ({counts}). The best scores: {best_scores}."
-    )
-    best = store.best()
-    results = results_text(best.result, max_result_chars) if best is not None else ""
-    if not results:
-        return section
-    # Without the results, the model reads a normalised score as the raw quantity (Milestone 1)
-    return f"{section}\nThe best solution's results: {results}"
-
-
-def current_strategy_section(current: StrategyRecord, score: float | None) -> str:
-    """Return the section on the current strategy: its direction, its score and its code."""
     return (
-        f"# Current strategy\n"
-        f"Direction: {current.direction or 'none'}\n"
-        f"Score: {format_score(score)} (the sum of the gains its children made over the best "
-        f"score; when none beat it, how close the nearest came)\n"
-        f"```python\n{(current.code or '').rstrip()}\n```"
+        f"# The run so far\n"
+        f"Iteration {run.iteration} of {run.iterations}. Best score: "
+        f"{format_score(store.best_score())}.\n"
+        f"Records: {run.population.run_records_text(run.numbers)}\n"
+        f"Solutions: {len(store.all())} ({counts})"
     )
+
+
+def statistics_section(run: RunSoFar) -> str:
+    """Return the population statistics (D30): the whole population's, then those of the run's
+    last K * W iterations."""
+    population = run.population
+    return "\n".join(
+        [
+            "# Population statistics",
+            *population.summary_lines(),
+            f"The run's last {run.window} iterations:",
+            *population.window_lines(run.iteration, run.window, run.numbers),
+        ]
+    )
+
+
+def best_solutions_section(store: Store, max_result_chars: int) -> str:
+    """Return the SHOWN_SOLUTIONS best solutions, by score, description and results (each cut
+    to max_result_chars), without code: which approaches exist."""
+    # sorted keeps the order of equal scores: the earlier first.
+    best = sorted(store.working(), key=lambda solution: -(solution.score or 0.0))
+    lines = ["# Best solutions"]
+    for solution in best[:SHOWN_SOLUTIONS]:
+        lines.append(
+            f"- {format_score(solution.score)}: {solution.description or 'no description'}"
+        )
+        # Without the results, the model reads a normalised score as the raw quantity (Milestone 1)
+        results = results_text(solution.result, max_result_chars)
+        if results:
+            lines.append(f"  Results: {results}")
+    return "\n".join(lines)
+
+
+def revised_strategy_section(parent: StrategyRecord, run: RunSoFar, language: str) -> str:
+    """Return the section on the strategy to revise: what any past strategy shows, with its
+    champion's code before its own, so that the model sees what its direction produced."""
+    lines = ["# Strategy to revise", *strategy_lines(parent, run)]
+    if parent.champion is not None:
+        lines.append(code_block(run.store.get(parent.champion["id"]).code, language))
+    lines.append(code_block(parent.code or "", "python"))
+    return "\n".join(lines)
+
+
+def past_strategies_section(others: list[StrategyRecord], run: RunSoFar) -> str:
+    """Return the section on the other past strategies; empty when there are none."""
+    if not others:
+        return ""
+    parts = ["# Other past strategies"]
+    for other in others:
+        lines = [f"## Strategy {other.number}", *strategy_lines(other, run)]
+        parts.append("\n".join([*lines, code_block(other.code or "", "python")]))
+    return "\n\n".join(parts)
+
+
+def strategy_lines(strategy: StrategyRecord, run: RunSoFar) -> list[str]:
+    """Return what the prompt says of a past strategy, from its own children: its direction,
+    score, iterations and how it ended, records and near misses, outcomes per change size,
+    champion and deployment."""
+    population = run.population
+    children = population.strategy_children(strategy.id)
+    return [
+        f"Direction: {strategy.direction or 'none'}",
+        f"Score: {format_score(strategy.score)}; iterations: {len(children)}; "
+        f"ended: {strategy.reason or 'still active'}",
+        population.records_text(children),
+        population.change_size_text(children),
+        f"Champion: {champion_text(strategy, run.store)}",
+        f"Deployment: {population.deployment_text(strategy.id)}",
+    ]
+
+
+def champion_text(strategy: StrategyRecord, store: Store) -> str:
+    """Return a strategy's champion (D26): its score, whether it set a new best for the run,
+    and its description."""
+    champion = strategy.champion
+    if champion is None:
+        return "none, no child works"
+    description = store.get(champion["id"]).description or "no description"
+    new_best = ", a new best for the run" if champion["new_best"] else ""
+    return f"score {format_score(champion['score'])}{new_best}; {description}"

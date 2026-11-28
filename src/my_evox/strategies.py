@@ -23,6 +23,8 @@ from my_evox.view import SolutionInView, View
 
 # The change sizes a strategy can ask of the solution model (D13)
 CHANGE_SIZES = ("free", "refine", "diverge")
+# The failures of a deployed strategy's code that retire it (D36)
+MAX_STRIKES = 3
 # The most inspirations a strategy may show besides the parent (D12)
 MAX_INSPIRATIONS = 4
 # The built-in strategies (D17), by name: files of the package, read as text

@@ -36,7 +36,7 @@ class DeploymentCheckTest(ToyRunTest):
         problem = replace(toy, strategies=replace(toy.strategies, select_timeout=0.5))
         # The same reply to the request and to both repair messages (D34)
         self.run_toy(FakeLLM(STAGNATING), 3, FakeLLM([reply] * 3), problem)
-        line = self.strategy_lines()[1]
+        line = self.status_lines()[1]
         self.assertEqual((line["number"], line["status"]), (1, "rejected"))
         self.assertIn("strategy 0 keeps running", self.console.getvalue())
         return line

@@ -117,7 +117,7 @@ class WorkerCopyTest(unittest.TestCase):
 class StrategyFactsTest(unittest.TestCase):
     def facts_after(self, gains: list[float], window: int = 3) -> tuple[int, bool, int, int]:
         """Return the judge's facts after children with these gains over a best of 0.5."""
-        judge = Judge(window=window, threshold=0.0)
+        judge = Judge(window, window, tau_relative=0.0, tau_floor=0.0)
         for gain in gains:
             judge.record(solution_with_score(0.5 + gain), 0.5)
         facts = judge.facts()

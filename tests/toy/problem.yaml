@@ -20,10 +20,14 @@ llm:
 evaluation:
   timeout: 10
 
-# How strategies are judged: small, so that the tests' short runs see stagnation
+# How strategies are judged: small, so that the tests' short runs see stagnation. Every gain
+# above 0 is a record, and a strategy is written however few iterations remain; the tests of
+# the warm-up set their own
 strategies:
   window: 2
-  threshold: 0.0
+  warm_up: 1
+  tau_relative: 0.0
+  tau_floor: 0.0
 
 # The fake replies of most tests are whole programs, and most tests give the fake strategy
 # model no reply for the operator texts; the tests of diffs and of the texts set their own

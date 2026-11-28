@@ -36,21 +36,29 @@ in YAML, holds the rest. For now it holds:
     evaluation:
       timeout: 360                           # seconds an evaluation may take; over it, the
                                              #   child gets the status timeout
-    strategies:
+    strategies:                              # optional, as each of its keys
       window: 5                              # W: a strategy stagnates when none of its last
-                                             #   W children set a record above tau (D25)
-      threshold: 0.0                         # tau: the smallest gain counted as progress,
-                                             #   in score units, 0 or more
+                                             #   W children set a record (D25); 10% of the
+                                             #   run's iterations if absent
+      warm_up: 5                             # n_min: a new strategy's first iterations (D20);
+                                             #   none is written when fewer remain (D25); W
+      tau_relative: 0.01                     # tau, the smallest gain that is a record: this
+      tau_floor: 1.0e-6                      #   share of the best score's size, and at least
+                                             #   the floor (D25; 1% and 1e-6)
       select_timeout: 5                      # optional: seconds one select may take (5)
       observe_timeout: 1                     # optional: seconds one observe may take (1)
       replay_timeout: 60                     # optional: seconds the replay of the history
                                              #   may take, when a strategy is deployed (60)
+      score_clipping: false                  # optional: true clips a score without records
+                                             #   to 0, as skydiscover's is (D24; false)
       initial_strategy: random               # optional: the built-in that starts the run,
                                              #   random (the paper's) or weighted (D17)
       direction_cap: 1500                    # optional: the longest direction, in characters
                                              #   (D13); a longer one fails its checks (1500)
       strategy_max_chars: 20000              # optional: the longest strategy code, in
                                              #   characters (D32; 20000)
+      rank_temperature: 1                    # optional: T, the strategy to revise is drawn
+                                             #   with p ~ exp(-rank / T) (D27; 1)
     prompt:                                  # optional
       max_result_chars: 2000                 # each result shown in a prompt is cut to this
       max_chars: 60000                       # the solution prompt's budget, both messages:
@@ -67,7 +75,7 @@ and says where it is (D45). New keys arrive with the features that use them.
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -103,8 +111,9 @@ REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gpt-oss")
 TIMEOUT_KEYS = ("select_timeout", "observe_timeout", "replay_timeout")
 # The built-in strategies a run can start with (D17)
 INITIAL_STRATEGIES = ("random", "weighted")
-# The optional length limits of the strategies section
-LENGTH_KEYS = ("direction_cap", "strategy_max_chars")
+# The strategies section's keys holding whole numbers of at least 1, and its tau keys
+COUNT_KEYS = ("window", "warm_up", "direction_cap", "strategy_max_chars")
+TAU_KEYS = ("tau_relative", "tau_floor")
 
 
 class ProblemError(ValueError):
@@ -180,10 +189,16 @@ class PromptSettings:
 class StrategySettings:
     """How strategies are judged (D25), and how long their calls may take (D10)."""
 
-    # W: how many of a strategy's last children the stagnation test looks at
-    window: int
-    # tau: the smallest gain that counts as progress, in score units
-    threshold: float
+    # W: how many of a strategy's last children the stagnation test looks at; None for 10% of
+    # the run's iterations
+    window: int | None = None
+    # n_min: a new strategy's first iterations (D20); no strategy is written when fewer remain
+    # (D25). None for W
+    warm_up: int | None = None
+    # tau, the smallest gain that is a record (D25): tau_relative of the best score's size, and
+    # at least tau_floor (the plan's P4), so that the test means the same on every scale
+    tau_relative: float = 0.01
+    tau_floor: float = 1e-6
     # The time limits of one select, one observe, and the whole replay of the history, in
     # seconds (the plan's P2): past one, the strategy's worker is killed and the call fails
     select_timeout: float = 5.0
@@ -191,10 +206,15 @@ class StrategySettings:
     replay_timeout: float = 60.0
     # The built-in strategy that starts the run: "random", the paper's, or "weighted" (D17)
     initial_strategy: str = "random"
+    # True to clip the score of a strategy without records to 0, giving skydiscover's score (D24,
+    # D4's ablation); false to keep its closest approach, negative
+    score_clipping: bool = False
     # The longest direction and the longest strategy code, in characters (D13, D32; the plan's
     # P1): a strategy over either fails its checks
     direction_cap: int = 1500
     strategy_max_chars: int = 20_000
+    # T: the strategy to revise is drawn with probability exp(-rank / T), rank 0 the best (D27)
+    rank_temperature: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -255,8 +275,8 @@ class Problem:
         top = checked_section(
             data,
             "the problem file",
-            required={"name", "description", "entry_functions", "llm", "evaluation", "strategies"},
-            optional={"prompt", "attempts_per_selection", "packages"},
+            required={"name", "description", "entry_functions", "llm", "evaluation"},
+            optional={"prompt", "attempts_per_selection", "packages", "strategies"},
         )
         attempts = DEFAULT_ATTEMPTS
         if "attempts_per_selection" in top:
@@ -272,7 +292,7 @@ class Problem:
             evaluator_folder=evaluator_folder,
             llm=build_llm(top["llm"]),
             evaluation=build_evaluation(top["evaluation"]),
-            strategies=build_strategies(top["strategies"]),
+            strategies=build_strategies(top.get("strategies", {})),
             prompt=build_prompt(top.get("prompt", {})),
             attempts_per_selection=attempts,
             packages=packages,
@@ -391,29 +411,34 @@ def build_prompt(section: Any) -> PromptSettings:
 
 
 def build_strategies(section: Any) -> StrategySettings:
-    """Return the settings of the strategies section, checked."""
+    """Return the settings of the strategies section, checked; the defaults for what it leaves
+    out."""
     where = "the strategies section"
-    optional = {*TIMEOUT_KEYS, *LENGTH_KEYS, "initial_strategy"}
-    strategies = checked_section(
-        section, where, required={"window", "threshold"}, optional=optional
-    )
-    # Only the optional keys the file gives; StrategySettings has the defaults of the others.
-    given: dict[str, Any] = {
-        key: checked_positive_number(strategies, key, where)
-        for key in TIMEOUT_KEYS
-        if key in strategies
-    }
-    for key in LENGTH_KEYS:
-        if key in strategies:
-            given[key] = checked_positive_integer(strategies, key, where)
-    if "initial_strategy" in strategies:
-        choices = INITIAL_STRATEGIES
-        given["initial_strategy"] = checked_choice(strategies, "initial_strategy", choices, where)
-    return StrategySettings(
-        window=checked_positive_integer(strategies, "window", where),
-        threshold=checked_number_at_least_zero(strategies, "threshold", where),
-        **given,
-    )
+    keys = {*COUNT_KEYS, *TAU_KEYS, *TIMEOUT_KEYS, "initial_strategy", "score_clipping"}
+    keys.add("rank_temperature")
+    strategies = checked_section(section, where, required=set(), optional=keys)
+    given = {key: checked_strategy_value(strategies, key, where) for key in strategies}
+    return StrategySettings(**given)
+
+
+def checked_strategy_value(strategies: dict[str, Any], key: str, where: str) -> Any:
+    """Return one value of the strategies section, checked as its key requires."""
+    if key in COUNT_KEYS:
+        return checked_positive_integer(strategies, key, where)
+    if key in TIMEOUT_KEYS or key == "rank_temperature":
+        return checked_positive_number(strategies, key, where)
+    if key in TAU_KEYS:
+        return checked_number_at_least_zero(strategies, key, where)
+    if key == "score_clipping":
+        return checked_flag(strategies, key, where)
+    return checked_choice(strategies, key, INITIAL_STRATEGIES, where)
+
+
+def resolved(settings: StrategySettings, iterations: int) -> StrategySettings:
+    """Return the settings with W and the warm-up set for a run of this many iterations: W is
+    10% of them unless the file sets it (D25), and the warm-up is W unless set (D20)."""
+    window = settings.window or max(1, round(iterations / 10))
+    return replace(settings, window=window, warm_up=settings.warm_up or window)
 
 
 def check_paths(initial_program: Path, evaluator_folder: Path) -> None:
@@ -481,6 +506,14 @@ def checked_packages(section: dict[str, Any], key: str, where: str) -> tuple[str
     if not isinstance(value, list) or not all(isinstance(name, str) and name for name in value):
         raise ProblemError(f"{key!r} in {where} must be a list of package names, got {value!r}")
     return tuple(value)
+
+
+def checked_flag(section: dict[str, Any], key: str, where: str) -> bool:
+    """Return the value of a key that must hold true or false."""
+    value = section[key]
+    if not isinstance(value, bool):
+        raise ProblemError(f"{key!r} in {where} must be true or false, got {value!r}")
+    return value
 
 
 def checked_choice(section: dict[str, Any], key: str, choices: tuple[str, ...], where: str) -> str:

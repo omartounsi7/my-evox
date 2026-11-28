@@ -670,6 +670,24 @@ champions, and the strategy model gets Appendix B's prompt. This completes the m
 Both math problems, 50 iterations, the cheap model. Look at the strategies' directions, their scores, the
 champions, and whether directions show in the children.
 
+**What it showed.** With `claude-haiku-5-5`, the two runs at once, stopped after 30 and 45 of their 50
+iterations: no failed call; 66 of 77 children `ok`, 9 `rejected` (diffs copied with other indentation or
+from an inspiration, broken markers), 2 `invalid` (a missing `import time`); $0.34 in all, $0.04 of it for
+the 13 strategies, whose prompts grew from 15,000 to 39,000 characters. Every strategy passed its checks
+at its first attempt, and the directions show in the children's descriptions (strategy 1's perimeter
+ring and corner-heavy starts in its children, the Riesz-energy and symmetric starts on MinMaxMinDist).
+But the record rule had nothing left to reward: circle packing passed 0.998 at iteration 9 (it reached
+0.998838, a sum of 2.6319), and MinMaxMinDist reached its best known 1.000016 at iteration 1, while a
+record needed a gain of 1% of the best, about 0.01, against scores whose ceiling is about 1. So every
+strategy after the first stagnated after its 5 children, a new best of +0.00037 counting for nothing,
+and their scores J were about 0. Ranked on that noise (2.6e-8 against 0 on MinMaxMinDist), strategy 1
+was the parent of all 11 strategies after it; directions began to repeat their inspirations nearly word
+for word; strategies whose code switches on `iterations_since_record` stayed in their stalled mode,
+against their own direction; and one analysis called a new best a record. Fixes: both problem files set
+`tau_relative` to 1e-4, and the execution trace says when a new best is not a record, as the system
+message now does; and the strategies without a record rank after those with one, the newest first
+(D27), rather than by their noise.
+
 ---
 
 ## Phase 5: the run
@@ -875,6 +893,10 @@ runs repeat with one worker.
 
 **P4. $\tau$'s absolute floor** (step 4.2). D25 says "small". Proposed: $10^{-6}$, so that it matters only
 when the best score is within $10^{-4}$ of 0.
+*Settled at step 4.2:* as proposed, as the strategies section's `tau_floor`, beside `tau_relative` (1%);
+$\tau$ is measured against the best score just before each child. $n_{\min}$ is the setting `warm_up`
+(default $W$), and $W$ is 10% of the iterations unless set; every key of the strategies section is
+optional.
 
 **P5. The trial's size** (step 3.6). D32 says "several" `select` calls. Proposed: 5.
 *Settled at step 3.6:* 5. The worker that passes the trial is the one deployed: its strategy has
