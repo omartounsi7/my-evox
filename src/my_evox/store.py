@@ -1,7 +1,7 @@
 """The Store: every solution of the run, kept in memory in the order it was added (D40).
 
 The framework alone adds solutions. Strategies never touch the store: they read a view of it,
-a tuple of frozen records, so that nothing they do can change a solution (D11).
+of frozen records (view.py, D15), so that nothing they do can change a solution (D11).
 
 The store also knows which solution first had each fingerprint, for the duplicate check (D33,
 D40). Rejected solutions are left out of it: they were never evaluated, and their code is the
@@ -10,18 +10,9 @@ the evolve-block markers among them.
 """
 
 import math
-from dataclasses import dataclass
 
 from my_evox.records import Solution, Status
-
-
-@dataclass(frozen=True)
-class SolutionInView:
-    """What a strategy sees of a working solution, for now: its id, score and code."""
-
-    id: str
-    score: float
-    code: str
+from my_evox.view import RunFacts, StrategyFacts, View, solutions_in_view
 
 
 class Store:
@@ -69,16 +60,14 @@ class Store:
             return -math.inf
         return best.score
 
-    def view(self) -> tuple[SolutionInView, ...]:
-        """Return what strategies may read: the working solutions, in the order they were added.
+    def working(self) -> list[Solution]:
+        """Return the working solutions, in the order they were added."""
+        return [solution for solution in self.solutions.values() if solution.result.works]
 
-        Solutions whose status is not ok are left out, so that no strategy can choose one.
-        """
-        entries = []
-        for solution in self.solutions.values():
-            if solution.result.works and solution.score is not None:
-                entries.append(SolutionInView(solution.id, solution.score, solution.code))
-        return tuple(entries)
+    def view(self, run: RunFacts, strategy: StrategyFacts) -> View:
+        """Return what a strategy reads before an iteration: every solution, with its computed
+        facts, and the run's and the strategy's facts given (D15)."""
+        return View(solutions_in_view(self.all()), run, strategy)
 
     def counts_by_status(self) -> dict[Status, int]:
         """Return how many solutions ended with each status, in Status's order, leaving out

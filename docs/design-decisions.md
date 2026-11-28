@@ -322,6 +322,13 @@ messages:
 - **the strategy itself**: its number of iterations, whether it is in warm-up, its records, and how many
   more of its children without a record would retire it (D25).
 
+- **As built** (step 3.3): `select` receives a `View` (`view.solutions`, `view.working()`, `view.get(id)`,
+  `view.run`, `view.strategy`); `observe` receives the child as the view shows it then, a
+  `SolutionInView`. The solutions' facts are computed from the solutions alone, by the same code in the
+  worker, from its copy, and in the run, so that both see the same view; only the run's and the
+  strategy's facts travel with each `select`. A gain is a plain difference here; a record is a gain
+  above $\tau$ (D23).
+
 *Why:* computed facts make strategies shorter and less error-prone. In Milestone 0 every strategy counted
 "children since the last record" itself; replay started each new one already counting its predecessor's
 stall, and thresholds above $W$ could never be reached before the strategy was retired.
@@ -619,6 +626,10 @@ Reply again in the same format." Up to 3 attempts in all. When all three fail:
 - with $K = 1$, the stagnated strategy keeps running until the next attempt (D22); a strategy retired after
   strikes (D36) is replaced meanwhile by the random built-in.
 
+- **As built** (step 3.7): the attempts share the strategy's number, and each is saved with its
+  attempt (1 to 3). A failed call of the strategy model leaves nothing to repair: the next attempt is
+  the same request.
+
 *Why:* skydiscover retries with the same prompt, without the error (§13.3).
 
 ### D35. Retries for solutions
@@ -646,6 +657,11 @@ and a crashed worker is restarted and rebuilt by replay. After 3 strikes during 
 strategy is retired like a stagnated one and its slot is refilled (D22); with $K = 1$ the run waits for the
 replacement. Only the strategy's own errors count: an LLM call or an evaluation that fails is never a
 strike.
+- **As built** (step 3.4): a strike is printed with its count; a failed `observe` leaves that child
+  unobserved; the strikes are counted per deployment and saved with the retired strategy, whose reason
+  is "struck out" (a stagnated one's is "stagnated"). The strikes are tested with stagnation, once a
+  selection is over (D35). When the struck-out strategy's replacement fails its checks, the random
+  built-in is deployed in its place as a new strategy numbered 0, with its own trial.
 
 ---
 

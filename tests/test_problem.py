@@ -178,6 +178,25 @@ class ProblemTest(unittest.TestCase):
         with self.assertRaisesRegex(ProblemError, "'attempts_per_selection' in the problem file"):
             self.load_text(VALID_FILE + "attempts_per_selection: 0\n")
 
+    def test_the_strategies_time_limits_are_the_plans_unless_set(self) -> None:
+        """P2: 5 s per select, 1 s per observe, 60 s for a whole replay."""
+        settings = self.load_text(VALID_FILE).strategies
+        limits = (settings.select_timeout, settings.observe_timeout, settings.replay_timeout)
+        self.assertEqual(limits, (5.0, 1.0, 60.0))
+        text = VALID_FILE.replace("  threshold: 0.5\n", "  threshold: 0.5\n  select_timeout: 2\n")
+        self.assertEqual(self.load_text(text).strategies.select_timeout, 2.0)
+        with self.assertRaisesRegex(ProblemError, "'observe_timeout' in the strategies section"):
+            self.load_text(text.replace("select_timeout: 2", "observe_timeout: 0"))
+
+    def test_the_initial_strategy_is_random_unless_set_to_weighted(self) -> None:
+        """D17: the paper's random strategy, or my-evolve's parent rule."""
+        self.assertEqual(self.load_text(VALID_FILE).strategies.initial_strategy, "random")
+        line = "  threshold: 0.5\n  initial_strategy: weighted\n"
+        text = VALID_FILE.replace("  threshold: 0.5\n", line)
+        self.assertEqual(self.load_text(text).strategies.initial_strategy, "weighted")
+        with self.assertRaisesRegex(ProblemError, "must be random or weighted, got 'greedy'"):
+            self.load_text(text.replace("weighted", "greedy"))
+
     def test_the_prompts_budget_is_60000_characters_unless_set(self) -> None:
         """D38's budget for the whole solution prompt."""
         self.assertEqual(self.load_text(VALID_FILE).prompt.max_chars, 60_000)

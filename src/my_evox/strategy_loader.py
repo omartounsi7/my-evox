@@ -1,28 +1,31 @@
-"""Strategies as code: loaded, checked, and run in the run's process.
+"""Strategies as code: loaded, checked, and run.
 
 A strategy is the code of a class named EvolvedSearchStrategy (D11): written by the strategy
 model, or, for the built-in random strategy, by hand in exactly the same form. Its code is run
 with exec, in a namespace that already holds the names the interface uses (Selection,
-SearchStrategy, Solution, SolutionInView, MAX_INSPIRATIONS, CHANGE_SIZES, and the random module,
-whose Random type the constructor receives); the code may import anything else it needs. The
-class is then built with the strategy's own random generator (D44) and wrapped in a
-LoadedStrategy, which checks every answer. Before it is deployed, a strategy replays every stored
-solution through observe (D16) and is asked to select once: a strategy that fails anywhere is
-rejected.
+SearchStrategy, SolutionInView, View, MAX_INSPIRATIONS, CHANGE_SIZES, and the random module, whose
+Random type the constructor receives); the code may import anything else it needs. The class is
+then built with the strategy's own random generator (D44) and wrapped in a LoadedStrategy, which
+checks every answer. Before it is deployed, a strategy replays every stored solution through
+observe (D16) and is asked to select once: a strategy that fails anywhere is rejected.
 
-LLM-written code runs here, in the run's process, with your files and network and without a
-time limit, until strategies move into their own process (step 3.1) and into Docker (3.2).
+The code runs where this module is used: in a strategy's worker (strategy_worker.py), never in
+the run's process, except for the built-in random strategy, the framework's own code, which
+stands in for a strategy that fails (D36).
 """
 
+import linecache
 import random
 from typing import Any
 
-from my_evox.records import Solution
-from my_evox.store import SolutionInView, Store
+from my_evox.store import Store
 from my_evox.strategies import CHANGE_SIZES, MAX_INSPIRATIONS, SearchStrategy, Selection
+from my_evox.view import SolutionInView, View, child_in_view
 
 # The name of the class the strategy model must write
 CLASS_NAME = "EvolvedSearchStrategy"
+# The file name the strategy's code gets in tracebacks
+STRATEGY_FILE_NAME = "<strategy>"
 # The longest part of a strategy's answer quoted in an error message
 MAX_QUOTED_ANSWER = 200
 
@@ -41,14 +44,14 @@ class LoadedStrategy(SearchStrategy):
         # The object built from the strategy model's class
         self.instance: Any = instance
 
-    def observe(self, child: Solution) -> None:
+    def observe(self, child: SolutionInView) -> None:
         """Pass the child to the strategy. Raises StrategyError if the strategy raises."""
         try:
             self.instance.observe(child)
         except Exception as error:
             raise StrategyError(f"observe raised {describe(error)}") from error
 
-    def select(self, view: tuple[SolutionInView, ...]) -> Selection:
+    def select(self, view: View) -> Selection:
         """Ask the strategy for a selection and check it. Raises StrategyError if it is invalid."""
         try:
             answer = self.instance.select(view)
@@ -64,8 +67,10 @@ def load_strategy(code: str, rng: random.Random) -> LoadedStrategy:
     its constructor raises.
     """
     namespace = strategy_namespace()
+    # Tracebacks show the strategy's own lines, as if it were a file.
+    linecache.cache[STRATEGY_FILE_NAME] = (len(code), None, code.splitlines(True), "")
     try:
-        exec(compile(code, "<strategy>", "exec"), namespace)
+        exec(compile(code, STRATEGY_FILE_NAME, "exec"), namespace)
     except Exception as error:
         raise StrategyError(f"the code does not run: {describe(error)}") from error
     strategy_class = namespace.get(CLASS_NAME)
@@ -88,8 +93,8 @@ def strategy_namespace() -> dict[str, Any]:
         "__name__": "evolved_strategy",
         "Selection": Selection,
         "SearchStrategy": SearchStrategy,
-        "Solution": Solution,
         "SolutionInView": SolutionInView,
+        "View": View,
         "MAX_INSPIRATIONS": MAX_INSPIRATIONS,
         "CHANGE_SIZES": CHANGE_SIZES,
         # The random strategy's code, shown to the strategy model as an example, writes
@@ -99,19 +104,21 @@ def strategy_namespace() -> dict[str, Any]:
     }
 
 
-def replay_and_check(strategy: LoadedStrategy, store: Store) -> None:
-    """Prepare a new strategy for deployment, checking it on the way.
+def replay_and_check(strategy: LoadedStrategy, store: Store, view: View) -> None:
+    """Prepare a strategy in this process for deployment, checking it on the way.
 
-    Every stored solution is replayed through observe, in order, so that the strategy's state
-    is what it would be had it watched the whole run (D16); then select is asked once and its
-    answer checked (D32). Raises StrategyError at the first failure.
+    Every stored solution is replayed through observe, in order, each as the view showed it
+    then, so that the strategy's state is what it would be had it watched the whole run (D16);
+    then select is asked once, with view, and its answer checked (D32). Raises StrategyError at
+    the first failure.
     """
-    for solution in store.all():
-        strategy.observe(solution)
-    strategy.select(store.view())
+    solutions = store.all()
+    for count in range(1, len(solutions) + 1):
+        strategy.observe(child_in_view(solutions[:count]))
+    strategy.select(view)
 
 
-def checked_selection(answer: object, view: tuple[SolutionInView, ...]) -> Selection:
+def checked_selection(answer: object, view: View) -> Selection:
     """Return the answer as a Selection if it is valid, else raise StrategyError saying why.
 
     Valid (D32): a working parent; at most MAX_INSPIRATIONS inspirations, all working; a known
@@ -119,7 +126,7 @@ def checked_selection(answer: object, view: tuple[SolutionInView, ...]) -> Selec
     """
     if not isinstance(answer, Selection):
         raise StrategyError(f"select returned {quoted(answer)}, not a Selection")
-    working_ids = {solution.id for solution in view}
+    working_ids = {solution.id for solution in view.working()}
     if not is_working_id(answer.parent_id, working_ids):
         raise StrategyError(f"the parent {quoted(answer.parent_id)} is not a working solution")
     if answer.change not in CHANGE_SIZES:

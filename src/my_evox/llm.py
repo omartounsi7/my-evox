@@ -119,10 +119,7 @@ class OpenAICompatibleLLM(LLM):
         try:
             response = self.client.chat.completions.create(
                 model=self.name,
-                messages=[
-                    {"role": "system", "content": prompt.system},
-                    {"role": "user", "content": prompt.user},
-                ],
+                messages=conversation(prompt),  # type: ignore[arg-type]
                 **self.generation_settings(),
             )
         except openai.OpenAIError as error:
@@ -193,6 +190,17 @@ class Ensemble:
         self.failures_in_a_row[name] += 1
         if self.failures_in_a_row[name] >= self.max_failures and name in self.active:
             self.active.remove(name)
+
+
+def conversation(prompt: Prompt) -> list[dict[str, str]]:
+    """Return a prompt's messages as the OpenAI-compatible interface takes them: the system
+    message, each earlier turn's user message and reply, then the user message."""
+    messages = [{"role": "system", "content": prompt.system}]
+    for user, reply in prompt.earlier:
+        messages.append({"role": "user", "content": user})
+        messages.append({"role": "assistant", "content": reply})
+    messages.append({"role": "user", "content": prompt.user})
+    return messages
 
 
 def api_key(settings: ModelSettings) -> str:

@@ -3,24 +3,19 @@
 This test grows with every step of the plan.
 """
 
-import contextlib
-import io
 import json
 import random
-import tempfile
 import unittest
 from dataclasses import replace
-from pathlib import Path
-from typing import Any
 
-from fakes import GREEDY_STRATEGY, TOY, FakeLLM, strategy_reply, toy_evaluator, toy_problem
+from fakes import GREEDY_STRATEGY, TOY, FakeLLM, strategy_reply, toy_problem, view_of
+from toy_runs import ToyRunTest
 
 from my_evox.llm import Ensemble, LLMError
-from my_evox.loop import RunError, run
+from my_evox.loop import TRIAL_SELECTS, RunError
 from my_evox.problem import Problem
 from my_evox.records import Solution, Status
 from my_evox.replies import find_code_block
-from my_evox.store import Store
 from my_evox.strategies import random_strategy_code
 from my_evox.strategy_loader import load_strategy, replay_and_check
 
@@ -38,7 +33,7 @@ RAISES = toy_reply("raise ValueError('no answer')")
 NO_CODE = "Sorry, I cannot help with that."
 
 # A strategy that passes its check, then fails at its first real call
-TIRED_STRATEGY = """\
+TIRED_STRATEGY = f"""\
 class EvolvedSearchStrategy:
     def __init__(self, rng):
         self.calls = 0
@@ -48,54 +43,13 @@ class EvolvedSearchStrategy:
 
     def select(self, view):
         self.calls += 1
-        if self.calls > 1:
+        if self.calls > {TRIAL_SELECTS}:
             raise RuntimeError("too tired")
-        return Selection(view[0].id, "free", ())
+        return Selection(view.working()[0].id, "free", ())
 """
 
 
-class LoopTest(unittest.TestCase):
-    def setUp(self) -> None:
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.output = Path(folder.name) / "run"
-        # What the runs print, kept here rather than shown
-        self.console = io.StringIO()
-
-    def run_toy(
-        self,
-        solution_model: FakeLLM | Ensemble,
-        iterations: int,
-        strategy_model: FakeLLM | None = None,
-        problem: Problem | None = None,
-    ) -> Store:
-        """Run the toy problem (W = 2) with fake models, keeping what it prints in self.console.
-
-        A fake model is the only one of its role; an ensemble is used as it is. Without a
-        strategy model, the run must never ask for a strategy: the fake one given has no reply
-        to give.
-        """
-        problem = problem or toy_problem()
-        if isinstance(solution_model, FakeLLM):
-            solution_model = Ensemble([solution_model])
-        strategy_models = Ensemble([strategy_model or FakeLLM([])])
-        with contextlib.redirect_stdout(self.console):
-            return run(
-                problem,
-                solution_model,
-                strategy_models,
-                toy_evaluator(problem),
-                iterations,
-                self.output,
-                seed=1,
-                run_id="test-run",
-            )
-
-    def strategy_lines(self) -> list[dict[str, Any]]:
-        """Return the lines of strategies.jsonl, in order."""
-        text = (self.output / "strategies.jsonl").read_text(encoding="utf-8")
-        return [json.loads(line) for line in text.splitlines()]
-
+class LoopTest(ToyRunTest):
     def test_children_are_evaluated_and_stored(self) -> None:
         store = self.run_toy(FakeLLM([BETTER, RAISES, NO_CODE]), iterations=3)
         initial, better, raises, no_code = store.all()
@@ -277,7 +231,7 @@ class LoopTest(unittest.TestCase):
         self.assertIn(random_strategy_code().rstrip(), shown)
         current_code = find_code_block(shown.split("# Current strategy", 1)[1]) or ""
         copied = load_strategy(current_code, random.Random(1))
-        replay_and_check(copied, store)
+        replay_and_check(copied, store, view_of(store))
         prompts = [prompt.user for prompt in solution_model.prompts]
         self.assertFalse(any("Direction" in prompt for prompt in prompts[:3]))
         self.assertTrue(prompts[3].startswith("# Direction of the search\nReturn larger numbers."))
@@ -294,20 +248,22 @@ class LoopTest(unittest.TestCase):
         self.assertAlmostEqual(lines[3]["score"], 0.2)
 
     def test_a_broken_strategy_is_dropped_and_the_old_one_keeps_running(self) -> None:
-        """Strategy 1 defines no EvolvedSearchStrategy: the random strategy gets another trial,
-        stagnates again after iteration 4, and strategy 2 takes over."""
+        """Strategy 1 defines no EvolvedSearchStrategy, in its three attempts: the random
+        strategy gets another trial, stagnates again after iteration 4, and strategy 2 takes
+        over."""
         solution_model = FakeLLM([RAISES] * 5)
         broken = strategy_reply("class Nothing:\n    pass\n")
-        strategy_model = FakeLLM([broken, strategy_reply(GREEDY_STRATEGY)])
+        strategy_model = FakeLLM([broken] * 3 + [strategy_reply(GREEDY_STRATEGY)])
         store = self.run_toy(solution_model, iterations=5, strategy_model=strategy_model)
         lines = self.strategy_lines()
         statuses = [(line["number"], line["status"]) for line in lines]
-        expected = [(0, "active"), (1, "rejected"), (0, "retired"), (2, "active"), (2, "active")]
+        rejected = [(1, "rejected")] * 3
+        expected = [(0, "active"), *rejected, (0, "retired"), (2, "active"), (2, "active")]
         self.assertEqual(statuses, expected)
         self.assertIn("no class named EvolvedSearchStrategy", lines[1]["error"])
         self.assertIn("strategy 0 keeps running", self.console.getvalue())
         children = store.all()[1:]
-        random_id, greedy_id = lines[0]["id"], lines[3]["id"]
+        random_id, greedy_id = lines[0]["id"], lines[5]["id"]
         self.assertEqual([child.strategy_id for child in children], [random_id] * 4 + [greedy_id])
 
     def test_every_call_is_saved_with_its_role_failed_ones_included(self) -> None:
@@ -407,7 +363,7 @@ class LoopTest(unittest.TestCase):
 
     def test_a_failed_strategy_model_call_is_a_rejection(self) -> None:
         solution_model = FakeLLM([RAISES] * 3)
-        strategy_model = FakeLLM([LLMError("fake-model: down")])
+        strategy_model = FakeLLM([LLMError("fake-model: down")] * 3)
         self.run_toy(solution_model, iterations=3, strategy_model=strategy_model)
         rejected = self.strategy_lines()[1]
         self.assertEqual((rejected["status"], rejected["code"]), ("rejected", None))
@@ -422,6 +378,41 @@ class LoopTest(unittest.TestCase):
         expected = "strategy 1 failed: select raised RuntimeError: too tired"
         self.assertIn(expected, self.console.getvalue())
         self.assertEqual(store.all()[3].strategy_id, self.strategy_lines()[2]["id"])
+
+    def test_the_view_carries_the_runs_and_the_strategys_facts(self) -> None:
+        """After its trial, the strategy reports what it sees before iteration 3: one iteration
+        left, two since the last record (none yet); none of its own children, and two more
+        without a record to retire it."""
+        reporting = (
+            "class EvolvedSearchStrategy:\n"
+            "    def __init__(self, rng):\n        self.calls = 0\n"
+            "    def observe(self, child):\n        pass\n"
+            "    def select(self, view):\n"
+            "        self.calls += 1\n"
+            "        run, mine = view.run, view.strategy\n"
+            f"        if self.calls > {TRIAL_SELECTS}:\n"
+            "            raise RuntimeError(f'run {run.iteration} {run.iterations_left} '\n"
+            "                f'{run.iterations_since_record}; mine {mine.iterations} '\n"
+            "                f'{mine.in_warm_up} {mine.children_until_retired}')\n"
+            "        return Selection(view.working()[0].id, 'free', ())\n"
+        )
+        solution_model = FakeLLM([RAISES, RAISES, BETTER])
+        strategy_model = FakeLLM([strategy_reply(reporting)])
+        self.run_toy(solution_model, iterations=3, strategy_model=strategy_model)
+        self.assertIn("RuntimeError: run 3 1 2; mine 0 True 2", self.console.getvalue())
+
+    def test_the_problem_file_chooses_the_initial_strategy(self) -> None:
+        """The weighted built-in starts the run, as strategy 0, and the strategy model is shown
+        its code when it replaces it; the random strategy still stands in for failures."""
+        toy = toy_problem()
+        problem = replace(toy, strategies=replace(toy.strategies, initial_strategy="weighted"))
+        solution_model = FakeLLM([RAISES, toy_reply("raise ValueError('none either')"), BETTER])
+        strategy_model = FakeLLM([strategy_reply(GREEDY_STRATEGY)])
+        self.run_toy(solution_model, 3, strategy_model=strategy_model, problem=problem)
+        first = self.strategy_lines()[0]
+        self.assertEqual(first["number"], 0)
+        self.assertIn("The weighted strategy", first["code"])
+        self.assertIn("The weighted strategy", strategy_model.prompts[0].user)
 
     def test_no_strategy_is_written_after_the_last_iteration(self) -> None:
         """Stagnation at the last iteration asks nothing of the strategy model."""

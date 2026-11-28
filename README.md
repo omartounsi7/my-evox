@@ -46,6 +46,11 @@ image is built the first time it is needed, which takes a few minutes; the conta
 the run ends. `--unsafe-local-evaluation` runs the evaluator folder's `evaluator.py` as a plain process
 on this machine instead, with your files and your network: it is for the tests' toy problem.
 
+Every strategy runs in a container of its own too, from an image holding Python and its standard library
+only (built the first time, in a minute), with the same isolation: its `select` must answer within 5 s
+and its `observe` within 1 s, or its container is killed. `--unsafe-local-strategies` runs strategies as
+plain processes instead, for the tests.
+
 A run needs the problem file's models reachable, in two roles: the solution models write the
 children, the strategy models the strategies and the operator texts' examples. Each role lists one
 model or more; each call draws one by its weight. Every model gets a test request before the run

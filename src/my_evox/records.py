@@ -146,6 +146,8 @@ class Solution:
     # The SHA-256 of its code, normalized, which detects duplicates (D40); None for code that
     # does not parse
     fingerprint: str | None = None
+    # The other solutions its prompt showed, in their order (D15); none for the initial program
+    inspiration_ids: tuple[str, ...] = ()
 
     @property
     def score(self) -> float | None:
@@ -158,6 +160,7 @@ class Solution:
             "id": self.id,
             "iteration": self.iteration,
             "parent_id": self.parent_id,
+            "inspiration_ids": list(self.inspiration_ids),
             "strategy_id": self.strategy_id,
             "change": self.change,
             "result": self.result.to_dict(),
@@ -181,6 +184,7 @@ class Solution:
                 change=data["change"],
                 description=data["description"],
                 fingerprint=data["fingerprint"],
+                inspiration_ids=tuple(data["inspiration_ids"]),
             )
         except KeyError as error:
             raise ValueError(f"a saved solution lacks the key {error}") from None
@@ -196,7 +200,8 @@ class StrategyRecord:
 
     # Identifies the strategy everywhere: in the solutions it chose parents for, and the files
     id: str
-    # 0 for the initial strategy, then 1, 2, ... in the order strategies are written
+    # 0 for the built-in initial strategy (and the random built-in, when it stands in for a
+    # strategy that struck out, D34), then 1, 2, ... in the order strategies are written
     number: int
     # "active" while it chooses the iterations, "retired" once replaced, or "rejected" if it
     # failed its checks and never ran
@@ -211,6 +216,12 @@ class StrategyRecord:
     score: float | None = None
     # Why it was rejected; None if it was not
     error: str | None = None
+    # Why it was retired: "stagnated" (D25) or "struck out" (D36); None while it is not
+    reason: str | None = None
+    # Its strikes during its deployment (D36)
+    strikes: int = 0
+    # Which attempt at its number it is: 1, or 2 and 3 for repairs (D34)
+    attempt: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         """Return the record as plain JSON values: one line of strategies.jsonl."""
@@ -220,6 +231,9 @@ class StrategyRecord:
             "status": self.status,
             "score": self.score,
             "error": self.error,
+            "reason": self.reason,
+            "strikes": self.strikes,
+            "attempt": self.attempt,
             "direction": self.direction,
             "analysis": self.analysis,
             # Last, so that the short fields stay readable at the start of each line

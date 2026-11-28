@@ -2,9 +2,10 @@
 
 The reply has three parts, in Appendix B's format: an analysis between <ANALYSIS> tags, a
 direction between <DIRECTION> tags, then the class EvolvedSearchStrategy in a fenced code
-block. The loop asks the model, so that the call is recorded like every other. Checks beyond
-these parts (the direction's cap, the code's length) arrive in step 3.6, and repairing a failed
-strategy in step 3.7.
+block. The loop asks the model, so that the call is recorded like every other. The reply's
+direction and code are then held to their length limits (D13, D32), before any of its code runs.
+A strategy that fails a check is sent back to the strategy model by the loop, in the same
+conversation, with the error (D34).
 """
 
 from dataclasses import dataclass
@@ -40,3 +41,17 @@ def parse_strategy_reply(reply: str) -> StrategyReply:
     if code is None:
         raise StrategyError("the reply has no code block after its <DIRECTION> section")
     return StrategyReply(analysis, direction, code)
+
+
+def check_lengths(reply: StrategyReply, direction_cap: int, max_code_chars: int) -> None:
+    """Raise StrategyError if the reply's direction is over its cap, or its code over its
+    length limit, both in characters."""
+    if len(reply.direction) > direction_cap:
+        raise StrategyError(
+            f"the direction has {len(reply.direction)} characters, more than its cap of "
+            f"{direction_cap}"
+        )
+    if len(reply.code) > max_code_chars:
+        raise StrategyError(
+            f"the code has {len(reply.code)} characters, more than the limit of {max_code_chars}"
+        )

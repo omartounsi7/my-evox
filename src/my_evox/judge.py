@@ -15,6 +15,7 @@ arrive in steps 4.1 and 4.2.
 import math
 
 from my_evox.records import Solution
+from my_evox.view import StrategyFacts
 
 
 def gain_of(score: float | None, best_before: float) -> float:
@@ -76,6 +77,28 @@ class Judge:
         if best_gain == -math.inf:
             return None
         return best_gain
+
+    def facts(self) -> StrategyFacts:
+        """Return what the strategy sees of itself in the view (D15)."""
+        return StrategyFacts(
+            iterations=len(self.gains),
+            in_warm_up=len(self.gains) < self.window,
+            records=len(self.records()),
+            children_until_retired=self.children_until_stagnation(),
+        )
+
+    def children_until_stagnation(self) -> int:
+        """Return how many more children without a record would make the strategy stagnate.
+
+        Its last record must leave the window of its last W children, and its trial of W
+        children must be complete; 0 when it has stagnated already.
+        """
+        since_record = 0
+        for gain in reversed(self.gains):
+            if gain > self.threshold:
+                break
+            since_record += 1
+        return max(self.window - since_record, self.window - self.children_in_trial, 0)
 
     def stagnated(self) -> bool:
         """True when none of the strategy's last W children set a record above tau.

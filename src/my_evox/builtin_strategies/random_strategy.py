@@ -11,13 +11,14 @@ class EvolvedSearchStrategy:
     def __init__(self, rng: random.Random) -> None:
         self.rng = rng
 
-    def observe(self, child: Solution) -> None:
+    def observe(self, child: SolutionInView) -> None:
         """Learn nothing from the child."""
 
-    def select(self, view: tuple[SolutionInView, ...]) -> Selection:
+    def select(self, view: View) -> Selection:
         """Draw a parent, then up to MAX_INSPIRATIONS other solutions, all uniformly."""
-        parent = self.rng.choice(view)
-        others = [solution for solution in view if solution.id != parent.id]
+        working = view.working()
+        parent = self.rng.choice(working)
+        others = [solution for solution in working if solution.id != parent.id]
         count = min(MAX_INSPIRATIONS, len(others))
         inspirations = self.rng.sample(others, count)
         return Selection(parent.id, "free", tuple(solution.id for solution in inspirations))

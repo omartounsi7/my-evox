@@ -10,6 +10,7 @@ archive of past strategies and the population statistics, arrives in steps 4.3 t
 """
 
 from my_evox.operators import OperatorTexts
+from my_evox.problem import StrategySettings
 from my_evox.prompt import Prompt
 from my_evox.records import StrategyRecord, format_score
 from my_evox.solution_prompt import results_text
@@ -31,7 +32,8 @@ strategy is active.
   LLM writes one child from them; the child is evaluated and stored.
 - The solution LLM sees your direction, the inspirations with their scores, results and code,
   the parent, then the text of the change size you chose. It never sees your code.
-- A strategy is replaced when none of its last {window} children sets a new best score.
+- A strategy is replaced when none of its last {window} children sets a record: a new best
+  score, above the best before it by more than {threshold:g}.
 
 # The change sizes
 The text the solution LLM sees for each change size:
@@ -44,26 +46,38 @@ The text the solution LLM sees for each change size:
 
 # What you write
 1. A short analysis of the run: what has worked, what has not, what could work.
-2. One direction for the solution LLM, in a few sentences: what to pursue. General enough that
-   children of different parents still differ; concrete enough to act on. It must not
-   contradict the problem. It never says how far to move from the parent (keep the
-   structure, rewrite it): the change size says that.
+2. One direction for the solution LLM, in at most {direction_cap} characters: what to pursue.
+   General enough that children of different parents still differ; concrete enough to act on.
+   It must not contradict the problem. It never says how far to move from the parent (keep
+   the structure, rewrite it): the change size says that.
 3. The class EvolvedSearchStrategy, which serves your direction, with three methods:
    - __init__(self, rng): rng is a random.Random of your own; make every random draw with it.
    - observe(self, child): called after every child is stored, in order; update your own
-     state here. child has the fields id, code, score (None unless it works), parent_id,
-     iteration and change; child.result.status.value is "ok", "rejected", "failed",
-     "invalid", "timeout" or "error".
-   - select(self, view): view is a tuple of the working solutions, each with the fields id,
-     score and code. Return Selection(parent_id, change, inspiration_ids), where change is
+     state here. child is a solution, as in the view below.
+   - select(self, view): return Selection(parent_id, change, inspiration_ids), where change is
      "free", "refine" or "diverge", and inspiration_ids lists at most {max_inspirations} ids
-     of other working solutions.
-   Selection, SearchStrategy, Solution, SolutionInView, MAX_INSPIRATIONS, CHANGE_SIZES and the
+     of other working solutions. The view is read-only:
+     - view.solutions: every solution, failed ones included, oldest first; view.working():
+       the working ones (status "ok"), the only possible parents and inspirations;
+       view.get(id): one solution by its id.
+     - Each solution has: id, code, description, status ("ok", "rejected", "failed",
+       "invalid", "timeout" or "error"), works(), score (None unless it works), metrics (a
+       dict), parent_id, inspiration_ids, strategy_id, change, iteration; and, computed:
+       gain_over_parent (its score minus its parent's), gain (its score minus the run's best
+       score just before it: above 0 for a new best), rank (1 for the best working solution;
+       None if it does not work), children (how many solutions have it as parent).
+     - view.run: iteration (the one about to be made), iterations_left, best_score,
+       iterations_since_record, active_strategies.
+     - view.strategy, yours: iterations (your children so far), in_warm_up, records,
+       children_until_retired (how many more of your children without a record retire you).
+   Selection, SearchStrategy, SolutionInView, View, MAX_INSPIRATIONS, CHANGE_SIZES and the
    random module are already defined, as in the current strategy's code; import anything else
    you use.
 
 # Constraints
 - Imports from Python's standard library only; no files, no network, no LLM calls.
+- At most {max_code_chars} characters of code.
+- select() must return within {select_seconds:g} s, observe() within {observe_seconds:g} s.
 - Never choose a failed solution; avoid always picking the same parent.
 - Keep it simple: the population is small.
 
@@ -77,6 +91,16 @@ The text the solution LLM sees for each change size:
 ```python
 the complete class
 ```"""
+
+
+# What the strategy model is told when its strategy fails its checks (D34, Appendix B)
+REPAIR_MESSAGE = "Your strategy failed: {error}. Reply again in the same format."
+
+
+def repair_message(error: str) -> str:
+    """Return the message that sends a failed strategy back to the strategy model, in the same
+    conversation (D34)."""
+    return REPAIR_MESSAGE.format(error=error.strip().rstrip("."))
 
 
 def build(
@@ -103,11 +127,16 @@ def build(
     return Prompt(system=system, user="\n\n".join(sections))
 
 
-def system_message(window: int, operator_texts: OperatorTexts) -> str:
+def system_message(settings: StrategySettings, operator_texts: OperatorTexts) -> str:
     """Return the system message, the same for every strategy of a run: it shows the run's
-    texts of the three change sizes."""
+    texts of the three change sizes, and the strategies' limits."""
     return SYSTEM_MESSAGE.format(
-        window=window,
+        window=settings.window,
+        threshold=settings.threshold,
+        direction_cap=settings.direction_cap,
+        max_code_chars=settings.strategy_max_chars,
+        select_seconds=settings.select_timeout,
+        observe_seconds=settings.observe_timeout,
         max_inspirations=MAX_INSPIRATIONS,
         free_text=operator_texts.text("free"),
         refine_text=operator_texts.refine.strip(),
@@ -121,7 +150,7 @@ def run_section(store: Store, iteration: int, iterations: int, max_result_chars:
     counts = ", ".join(
         f"{count} {status.value}" for status, count in store.counts_by_status().items()
     )
-    scores = sorted((entry.score for entry in store.view()), reverse=True)
+    scores = sorted((solution.score or 0.0 for solution in store.working()), reverse=True)
     best_scores = ", ".join(format_score(score) for score in scores[:SHOWN_SCORES])
     section = (
         f"# The run so far\n"

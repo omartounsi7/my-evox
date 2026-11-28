@@ -47,14 +47,22 @@ from my_evox.records import LLMCall, Result, Solution, Status, StrategyRecord, U
 from my_evox.replies import ParsedReply, parse_reply
 from my_evox.run_folder import RunFolder
 from my_evox.store import Store
-from my_evox.strategies import SearchStrategy, Selection, random_strategy_code, strategy_rng
+from my_evox.strategies import (
+    Selection,
+    builtin_strategy_code,
+    random_strategy_code,
+    strategy_rng,
+    strategy_seed,
+)
+from my_evox.strategy_handle import StrategyHandle, StrategyLimits, WorkerError, WorkerLauncher
 from my_evox.strategy_loader import (
     LoadedStrategy,
     StrategyError,
     load_strategy,
     replay_and_check,
 )
-from my_evox.strategy_writer import StrategyReply, parse_strategy_reply
+from my_evox.strategy_writer import StrategyReply, check_lengths, parse_strategy_reply
+from my_evox.view import RunFacts, StrategyFacts, View
 
 # The two roles a model can have (D5)
 SOLUTION_ROLE = "solution"
@@ -62,6 +70,15 @@ STRATEGY_ROLE = "strategy"
 # The statuses after which a selection is tried again (D35): the program's faults. An error is
 # the infrastructure's fault, and is not retried.
 RETRIED_STATUSES = (Status.REJECTED, Status.FAILED, Status.TIMEOUT, Status.INVALID)
+# The strikes that retire a deployed strategy (D36)
+MAX_STRIKES = 3
+# How many times the trial before deployment asks a new strategy to select (D32; the plan's P5)
+TRIAL_SELECTS = 5
+# The attempts at a new strategy, repairs included (D34)
+REPAIR_ATTEMPTS = 3
+# Why a strategy is retired
+STAGNATED = "stagnated"
+STRUCK_OUT = "struck out"
 
 
 class RunError(Exception):
@@ -70,9 +87,9 @@ class RunError(Exception):
 
 @dataclass
 class ActiveStrategy:
-    """The strategy choosing the iterations, and its record."""
+    """The strategy choosing the iterations, held by its worker, and its record."""
 
-    strategy: SearchStrategy
+    strategy: StrategyHandle
     record: StrategyRecord
 
 
@@ -89,6 +106,7 @@ class Run:
         iterations: int,
         seed: int,
         run_id: str,
+        workers: WorkerLauncher,
     ) -> None:
         self.problem: Problem = problem
         # The initial program's code, whose code outside the evolve blocks every child keeps
@@ -112,10 +130,19 @@ class Run:
         self.usage: dict[str, Usage] = {SOLUTION_ROLE: Usage(), STRATEGY_ROLE: Usage()}
         # Every solution of the run
         self.store: Store = Store()
-        # The random strategy: the initial strategy (D17), and the stand-in for a strategy that
-        # fails while it runs (D36); and the active strategy, which it is at first
+        # Where the strategies' workers run, and how long their calls may take (D10)
+        self.workers: WorkerLauncher = workers
+        settings = problem.strategies
+        self.limits: StrategyLimits = StrategyLimits(
+            settings.select_timeout, settings.observe_timeout, settings.replay_timeout
+        )
+        # The random strategy, the stand-in for a strategy that fails while it runs (D36): the
+        # framework's own code, run in this process so that it cannot fail as a worker can
         self.random_strategy: LoadedStrategy = load_random_strategy(seed)
-        self.active: ActiveStrategy = initial_strategy(self.random_strategy)
+        # The active strategy: at first the built-in initial strategy (D17), whose worker start()
+        # starts
+        code = builtin_strategy_code(settings.initial_strategy)
+        self.active: ActiveStrategy = initial_strategy(self.handle_for(code, 0))
         # How many strategies the strategy model has written, rejected ones included
         self.strategies_written: int = 0
         # Judges the active strategy from its children
@@ -123,21 +150,61 @@ class Run:
         # The texts of the change sizes (D14): skydiscover's generic ones until start() settles
         # the run's
         self.operator_texts: OperatorTexts = GENERIC_TEXTS
+        # The iteration of the run's last record, for the view (D15); 0 before any
+        self.last_record_iteration: int = 0
+        # The active strategy's strikes during its deployment (D36)
+        self.strikes: int = 0
 
     def start(self) -> None:
         """Send every model its test request, evaluate and keep the initial program, settle the
-        run's operator texts, and check the random strategy. Raises RunError if one fails."""
+        run's operator texts, and start the initial strategy's worker. Raises RunError if one
+        of them fails."""
         self.check_models()
         initial = self.evaluated_initial_program()
         self.operator_texts = self.written_operator_texts()
         self.folder.save_run_info(self.run_info())
         self.keep(initial)
-        # The random strategy is checked like any other, though it is the framework's own code.
+        # The built-in strategies are checked like any other, though they are the framework's
+        # own code.
         try:
-            replay_and_check(self.random_strategy, self.store)
+            replay_and_check(self.random_strategy, self.store, self.view(1))
+            self.prepare(self.active.strategy, 1, 0)
         except StrategyError as error:
-            raise RunError(f"the random strategy fails its checks: {error}") from error
+            raise RunError(f"the initial strategy fails its checks: {error}") from error
         self.folder.save_strategy(self.active.record)
+
+    def handle_for(self, code: str, number: int) -> StrategyHandle:
+        """Return the handle of strategy number's worker, not started yet; its random generator
+        is seeded from the run's seed and the strategy's number (D44)."""
+        return StrategyHandle(self.workers, code, strategy_seed(self.seed, number), self.limits)
+
+    def prepare(self, handle: StrategyHandle, iteration: int, number: int) -> None:
+        """Check strategy number, held by handle, as D32 does, as a new strategy before
+        iteration: its worker loads it (its class and two methods), the history is replayed
+        through it (D16), then the trial asks it to select TRIAL_SELECTS times, each answer
+        valid and in time.
+
+        A strategy picking the same parent in every trial call is logged, not rejected: no
+        child arrives between the calls. Raises StrategyError at the first failure, the worker
+        then closed; RunError if the worker cannot start at all.
+        """
+        settings = self.problem.strategies
+        view = self.view(iteration, Judge(settings.window, settings.threshold).facts())
+        try:
+            handle.start()
+            handle.replay(self.store.all())
+            parents = {handle.select(view).parent_id for _ in range(TRIAL_SELECTS)}
+        except StrategyError:
+            handle.close()
+            raise
+        except WorkerError as error:
+            raise RunError(str(error)) from error
+        if len(parents) == 1 and len(view.working()) > 1:
+            print(console.same_parent_line(number, TRIAL_SELECTS))
+
+    def close(self) -> None:
+        """Stop the active strategy's worker."""
+        self.active.strategy.close()
 
     def check_models(self) -> None:
         """Send every model of both roles a test request, recorded like any call (D39).
@@ -207,7 +274,7 @@ class Run:
 
     def strategy_system_message(self) -> str:
         """Return the strategy prompt's system message, the same for the whole run."""
-        return strategy_prompt.system_message(self.problem.strategies.window, self.operator_texts)
+        return strategy_prompt.system_message(self.problem.strategies, self.operator_texts)
 
     def run_selection(self, first_iteration: int) -> int:
         """Run one selection, its first attempt at first_iteration; return the last iteration
@@ -218,7 +285,7 @@ class Run:
         attempts_per_selection attempts in all, each an iteration (D35). A working child, an
         error (not the program's fault), a failed call or the run's last iteration ends it.
         """
-        selection = self.select()
+        selection = self.select(first_iteration)
         failed: list[Solution] = []
         end = min(first_iteration + self.problem.attempts_per_selection, self.iterations + 1)
         last_iteration = first_iteration
@@ -231,9 +298,19 @@ class Run:
         # Judged once the selection is over, so that no strategy is replaced in the middle of its
         # own selection. After the last iteration, a new strategy would never run: none is
         # written.
-        if self.judge.stagnated() and last_iteration < self.iterations:
-            self.replace_strategy(last_iteration)
+        if last_iteration < self.iterations:
+            self.judge_active(last_iteration)
         return last_iteration
+
+    def judge_active(self, iteration: int) -> None:
+        """Replace the active strategy if it struck out (D36) or stagnated (D25)."""
+        if self.strikes >= MAX_STRIKES:
+            print(console.struck_out_line(self.active.record.number, self.strikes))
+            self.replace_strategy(iteration, STRUCK_OUT)
+        elif self.judge.stagnated():
+            number, score = self.active.record.number, self.judge.strategy_score()
+            print(console.stagnated_line(number, score, self.problem.strategies.window))
+            self.replace_strategy(iteration, STAGNATED)
 
     def attempt(
         self, selection: Selection, failed: list[Solution], iteration: int
@@ -252,14 +329,15 @@ class Run:
         best_before = self.store.best_score()
         self.keep(child)
         self.show_child(child)
-        self.judge.record(child, best_before)
+        if self.judge.record(child, best_before) > self.problem.strategies.threshold:
+            self.last_record_iteration = iteration
         self.print_iteration(iteration, child)
         return child
 
     def finish(self) -> None:
         """Write the active strategy's final score to strategies.jsonl, and print what each
         role's calls took."""
-        final = replace(self.active.record, score=self.judge.strategy_score())
+        final = replace(self.active.record, score=self.judge.strategy_score(), strikes=self.strikes)
         self.folder.save_strategy(final)
         for role, usage in self.usage.items():
             print(console.usage_line(role, usage))
@@ -309,14 +387,26 @@ class Run:
         self.folder.save_llm_call(call)
         self.usage[call.role].add(call)
 
-    def select(self) -> Selection:
-        """Return the active strategy's selection; the random strategy's if the active one fails."""
-        view = self.store.view()
+    def view(self, iteration: int, strategy: StrategyFacts | None = None) -> View:
+        """Return the view a strategy reads before iteration (D15); its own facts are the
+        active strategy's unless strategy gives others."""
+        run = RunFacts(
+            iteration=iteration,
+            iterations_left=self.iterations - iteration + 1,
+            best_score=self.store.best_score(),
+            iterations_since_record=iteration - 1 - self.last_record_iteration,
+            active_strategies=1,
+        )
+        return self.store.view(run, strategy or self.judge.facts())
+
+    def select(self, iteration: int) -> Selection:
+        """Return the active strategy's selection for iteration; the random strategy's if the
+        active one fails."""
+        view = self.view(iteration)
         try:
             return self.active.strategy.select(view)
         except StrategyError as error:
-            consequence = "the random strategy chooses this iteration"
-            print(console.strategy_failed_line(self.active.record.number, str(error), consequence))
+            self.strike(error, "the random strategy chooses this iteration")
             return self.random_strategy.select(view)
 
     def prompt_for(self, selection: Selection, failed: list[Solution]) -> Prompt:
@@ -357,6 +447,7 @@ class Run:
             strategy_id=self.active.record.id,
             change=selection.change,
             description=parsed.description,
+            inspiration_ids=selection.inspiration_ids,
             fingerprint=fingerprint(code, self.problem.language),
         )
 
@@ -387,12 +478,37 @@ class Run:
             self.folder.save_best(solution)
 
     def show_child(self, child: Solution) -> None:
-        """Pass the child to the active strategy; if the strategy fails, the run goes on."""
+        """Pass the child to the active strategy; if the strategy fails, it gets a strike and the
+        run goes on."""
         try:
             self.active.strategy.observe(child)
         except StrategyError as error:
-            consequence = "this child goes unobserved"
+            self.strike(error, "this child goes unobserved")
+
+    def strike(self, error: StrategyError, consequence: str) -> None:
+        """Count a strike against the active strategy (D36), saying so with its consequence,
+        and restart its worker if the failure ended it."""
+        self.strikes += 1
+        said = f"strike {self.strikes} of {MAX_STRIKES}; {consequence}"
+        print(console.strategy_failed_line(self.active.record.number, str(error), said))
+        if not self.active.strategy.alive and self.strikes < MAX_STRIKES:
+            self.restart_active()
+
+    def restart_active(self) -> None:
+        """Start a fresh worker for the active strategy, its state rebuilt by replay (D16, D36).
+
+        If that fails too, the strategy stays without a worker: its next calls fail, each a
+        strike.
+        """
+        handle = self.active.strategy
+        try:
+            handle.start()
+            handle.replay(self.store.all())
+        except StrategyError as error:
+            consequence = "its worker could not be restarted"
             print(console.strategy_failed_line(self.active.record.number, str(error), consequence))
+        except WorkerError as error:
+            raise RunError(str(error)) from error
 
     def print_iteration(self, iteration: int, child: Solution) -> None:
         """Print the iteration's line: the child, the best score, the strategy and its score."""
@@ -406,42 +522,75 @@ class Run:
         )
         print(line)
 
-    def replace_strategy(self, iteration: int) -> None:
-        """Replace the stagnated strategy, or give it another trial if no new strategy passes."""
-        number, score = self.active.record.number, self.judge.strategy_score()
-        print(console.stagnated_line(number, score, self.problem.strategies.window))
+    def replace_strategy(self, iteration: int, reason: str) -> None:
+        """Replace the active strategy, retired for reason, by a new one.
+
+        If no new strategy passes its checks, a stagnated strategy gets another trial; one that
+        struck out gives way to the random built-in (D34).
+        """
         candidate = self.write_candidate(iteration)
-        if candidate is None:
+        if candidate is None and reason == STAGNATED:
+            print(console.another_trial_line(self.active.record.number))
             self.judge.new_trial()
             return
-        self.retire_active()
+        if candidate is None:
+            print(console.stand_in_line(self.active.record.number))
+            candidate = self.random_stand_in(iteration)
+        self.retire_active(reason)
         self.deploy(candidate)
 
-    def write_candidate(self, iteration: int) -> ActiveStrategy | None:
-        """Ask the strategy model for a new strategy and check it (D32).
+    def random_stand_in(self, iteration: int) -> ActiveStrategy:
+        """Return the random built-in, ready to stand in for a struck-out strategy, as a new
+        deployment numbered 0 (D34). Raises RunError if it fails its checks: the framework's own
+        code must not."""
+        handle = self.handle_for(random_strategy_code(), 0)
+        try:
+            self.prepare(handle, iteration + 1, 0)
+        except StrategyError as error:
+            raise RunError(f"the random built-in fails its checks: {error}") from error
+        return initial_strategy(handle)
 
-        Returns it ready to deploy, its state rebuilt by replay (D16), or None if it was
-        rejected.
+    def write_candidate(self, iteration: int) -> ActiveStrategy | None:
+        """Ask the strategy model for a new strategy and check it (D32); if it fails, send it
+        back in the same conversation, with the error, up to REPAIR_ATTEMPTS attempts in all
+        (D34). A failed call counts as an attempt (D39), and is followed by the same request.
+
+        Returns the strategy ready to deploy, its state rebuilt by replay (D16), or None if
+        every attempt failed.
         """
         self.strategies_written += 1
         number = self.strategies_written
         prompt = self.strategy_prompt(iteration)
-        try:
-            text = self.ask(STRATEGY_ROLE, prompt, iteration, number)
-            reply = parse_strategy_reply(text)
-        except (LLMError, StrategyError) as error:
-            self.reject(number, None, str(error))
-            return None
-        try:
-            strategy = load_strategy(reply.code, strategy_rng(self.seed, number))
-            replay_and_check(strategy, self.store)
-        except StrategyError as error:
-            self.reject(number, reply, str(error))
-            return None
+        for attempt in range(1, REPAIR_ATTEMPTS + 1):
+            try:
+                text = self.ask(STRATEGY_ROLE, prompt, iteration, number)
+            except LLMError as error:
+                self.reject(number, attempt, None, str(error))
+                continue
+            reply = None
+            try:
+                reply = parse_strategy_reply(text)
+                return self.deployable(reply, number, attempt, iteration)
+            except StrategyError as error:
+                self.reject(number, attempt, reply, str(error))
+                prompt = prompt.followed_by(text, strategy_prompt.repair_message(str(error)))
+        return None
+
+    def deployable(
+        self, reply: StrategyReply, number: int, attempt: int, iteration: int
+    ) -> ActiveStrategy:
+        """Return the strategy of a reply, checked (D32) and ready to deploy before iteration.
+
+        Raises StrategyError at the first check it fails.
+        """
+        settings = self.problem.strategies
+        check_lengths(reply, settings.direction_cap, settings.strategy_max_chars)
+        handle = self.handle_for(reply.code, number)
+        self.prepare(handle, iteration + 1, number)
         record = StrategyRecord(
-            new_id(), number, "active", reply.code, reply.direction, reply.analysis
+            new_id(), number, "active", reply.code, reply.direction, reply.analysis, attempt=attempt
         )
-        return ActiveStrategy(strategy, record)
+        return ActiveStrategy(handle, record)
 
     def strategy_prompt(self, iteration: int) -> Prompt:
         """Return the prompt asking the strategy model to replace the active strategy."""
@@ -456,8 +605,9 @@ class Run:
             self.problem.prompt.max_result_chars,
         )
 
-    def reject(self, number: int, reply: StrategyReply | None, error: str) -> None:
-        """Record a strategy that failed its checks, with whatever its reply held."""
+    def reject(self, number: int, attempt: int, reply: StrategyReply | None, error: str) -> None:
+        """Record an attempt at strategy number that failed its checks, with whatever its reply
+        held, and say what comes next."""
         record = StrategyRecord(
             id=new_id(),
             number=number,
@@ -466,19 +616,33 @@ class Run:
             direction=reply.direction if reply else None,
             analysis=reply.analysis if reply else None,
             error=error,
+            attempt=attempt,
         )
         self.folder.save_strategy(record)
-        print(console.rejected_line(number, error, self.active.record.number))
+        if attempt < REPAIR_ATTEMPTS:
+            consequence = f"asking for a repair (attempt {attempt + 1} of {REPAIR_ATTEMPTS})"
+        else:
+            consequence = f"no attempt left of {REPAIR_ATTEMPTS}"
+        print(console.rejected_line(number, error, consequence))
 
-    def retire_active(self) -> None:
-        """Record the active strategy as retired, with its final score."""
-        retired = replace(self.active.record, status="retired", score=self.judge.strategy_score())
+    def retire_active(self, reason: str) -> None:
+        """Record the active strategy as retired, with its reason, final score and strikes."""
+        retired = replace(
+            self.active.record,
+            status="retired",
+            reason=reason,
+            score=self.judge.strategy_score(),
+            strikes=self.strikes,
+        )
         self.folder.save_strategy(retired)
 
     def deploy(self, candidate: ActiveStrategy) -> None:
-        """Make a checked strategy the active one; its direction reaches the next prompts."""
+        """Make a checked strategy the active one, its predecessor's worker stopped; its
+        direction reaches the next prompts."""
+        self.active.strategy.close()
         self.active = candidate
         self.judge.new_strategy()
+        self.strikes = 0
         self.folder.save_strategy(candidate.record)
         print(console.deployed_line(candidate.record.number, candidate.record.direction))
 
@@ -509,19 +673,19 @@ def call_record(
 
 
 def load_random_strategy(seed: int) -> LoadedStrategy:
-    """Return the random strategy, loaded from its code like any strategy, as number 0."""
+    """Return the random strategy, loaded in this process from its code like any strategy, as
+    number 0, the stand-in for a strategy that fails while it runs (D36)."""
     return load_strategy(random_strategy_code(), strategy_rng(seed, 0))
 
 
-def initial_strategy(random_strategy: LoadedStrategy) -> ActiveStrategy:
-    """Return the random strategy as the run's first active strategy, number 0 (D17).
+def initial_strategy(handle: StrategyHandle) -> ActiveStrategy:
+    """Return the run's first active strategy, number 0, held by handle (D17).
 
     Its record holds its code, which the strategy model sees when it replaces it: the same code
-    the run loaded, written as the strategy model must write its own.
+    the worker loads, written as the strategy model must write its own.
     """
-    code = random_strategy_code()
-    record = StrategyRecord(new_id(), 0, "active", code, direction=None, analysis=None)
-    return ActiveStrategy(random_strategy, record)
+    record = StrategyRecord(new_id(), 0, "active", handle.code, direction=None, analysis=None)
+    return ActiveStrategy(handle, record)
 
 
 def run(
@@ -533,18 +697,23 @@ def run(
     output: Path,
     seed: int,
     run_id: str,
+    workers: WorkerLauncher,
 ) -> Store:
-    """Run the whole evolution and return its store of solutions.
+    """Run the whole evolution and return its store of solutions; the strategies' workers are
+    started by workers, and stopped however the run ends.
 
     Raises RunError if a model fails its test request, if the initial program gets no score, or
     if a role is left without a model; FileExistsError if output already holds a run.
     """
     folder = RunFolder(output, problem.initial_program.suffix)
     models = (solution_models, strategy_models)
-    the_run = Run(problem, *models, evaluator, folder, iterations, seed, run_id)
-    the_run.start()
-    iteration = 1
-    while iteration <= iterations:
-        iteration = the_run.run_selection(iteration) + 1
-    the_run.finish()
+    the_run = Run(problem, *models, evaluator, folder, iterations, seed, run_id, workers)
+    try:
+        the_run.start()
+        iteration = 1
+        while iteration <= iterations:
+            iteration = the_run.run_selection(iteration) + 1
+        the_run.finish()
+    finally:
+        the_run.close()
     return the_run.store

@@ -48,17 +48,41 @@ def deployed_line(strategy_number: int, direction: str | None) -> str:
     return f"strategy {strategy_number} deployed; its direction: {one_line(direction or 'none')}"
 
 
-def rejected_line(strategy_number: int, error: str, active_number: int) -> str:
-    """Return the line printed when a new strategy fails its checks, saying why."""
-    return (
-        f"strategy {strategy_number} rejected: {short_error(error)}; "
-        f"strategy {active_number} keeps running for another trial"
-    )
+def rejected_line(strategy_number: int, error: str, consequence: str) -> str:
+    """Return the line printed when a new strategy fails its checks, saying why and what
+    comes next."""
+    return f"strategy {strategy_number} rejected: {short_error(error)}; {consequence}"
+
+
+def another_trial_line(strategy_number: int) -> str:
+    """Return the line printed when no new strategy passed its checks, and the stagnated one
+    keeps running (D34)."""
+    return f"strategy {strategy_number} keeps running for another trial"
 
 
 def strategy_failed_line(strategy_number: int, error: str, consequence: str) -> str:
     """Return the line printed when the active strategy fails while it runs (D36)."""
     return f"strategy {strategy_number} failed: {short_error(error)}; {consequence}"
+
+
+def same_parent_line(strategy_number: int, calls: int) -> str:
+    """Return the line printed when a new strategy picks the same parent in every call of its
+    trial: logged, not a reason to reject it (D32)."""
+    return f"strategy {strategy_number} picked the same parent in all {calls} calls of its trial"
+
+
+def struck_out_line(strategy_number: int, strikes: int) -> str:
+    """Return the line printed when the active strategy is retired for its strikes (D36)."""
+    return f"strategy {strategy_number} struck out after {strikes} strikes; writing a new strategy"
+
+
+def stand_in_line(strategy_number: int) -> str:
+    """Return the line printed when the random built-in stands in for a struck-out strategy
+    whose replacement failed its checks (D34)."""
+    return (
+        f"the random built-in stands in for strategy {strategy_number}, as strategy 0, "
+        "until a new strategy is written"
+    )
 
 
 def usage_line(role: str, usage: Usage) -> str:

@@ -7,13 +7,14 @@ from fakes import GREEDY_STRATEGY, solution_with_score, strategy_reply
 
 from my_evox import strategy_prompt
 from my_evox.operators import GENERIC_TEXTS
+from my_evox.problem import StrategySettings
 from my_evox.records import Result, StrategyRecord
 from my_evox.store import Store
 from my_evox.strategy_loader import StrategyError
 from my_evox.strategy_writer import parse_strategy_reply
 
-# The system message of a run with W = 5 and the generic operator texts
-SYSTEM = strategy_prompt.system_message(5, GENERIC_TEXTS)
+# The system message of a run with W = 5, the default limits and the generic operator texts
+SYSTEM = strategy_prompt.system_message(StrategySettings(window=5, threshold=0.0), GENERIC_TEXTS)
 
 
 class ParseTest(unittest.TestCase):
@@ -58,7 +59,12 @@ class StrategyPromptTest(unittest.TestCase):
         prompt = strategy_prompt.build(
             SYSTEM, "Return a large number.", store, 4, 30, current, -0.2, 2000
         )
-        self.assertIn("none of its last 5 children", prompt.system)
+        self.assertIn("none of its last 5 children sets a record", prompt.system)
+        self.assertIn("by more than 0.", prompt.system)
+        # The limits a strategy is checked against (D13, D32, D10)
+        self.assertIn("in at most 1500 characters", prompt.system)
+        self.assertIn("At most 20000 characters of code.", prompt.system)
+        self.assertIn("select() must return within 5 s, observe() within 1 s", prompt.system)
         # The three change sizes' texts, and the rule that the direction leaves them alone (D13)
         self.assertIn("## free\nAny change that improves the score.", prompt.system)
         self.assertIn("## refine\n## IMPORTANT", prompt.system)

@@ -594,6 +594,21 @@ the run when it misbehaves, and is checked and repaired before it is deployed.
 Milestone 2's runs with strategies in Docker. Look at what the strategy model writes, how often its
 strategies fail their checks and why, and whether repair fixes them.
 
+**What it showed.** With `claude-haiku-5-5`, the two runs at once: no failed call; 52 of 60 children
+`ok`, 9 `rejected` (6 diffs that did not apply, a duplicate, a compile error, broken markers), 1
+`failed`; $0.24 in all. All 8 strategies the strategy model wrote passed their checks at their first
+attempt: no repair, no strike, no worker that crashed or ran over its time limit, so repairs and strikes
+are tested by the tests alone so far. The containers cost no time that shows: on circle packing the LLM's
+and the evaluations' time add up to the run's 24 minutes, the evaluations taking most of it (40 to 55 s a
+child, as programs optimised longer). The strategies (2,200 to 3,800 characters, directions of 900 to 1,300)
+all kept state in `observe` and read the view's computed facts (`children`, `gain`, `rank`), none of
+`view.run` or `view.strategy`. Circle packing reached 0.998991 (a sum of 2.6323, against Milestone 2's
+2.6311), from the first generated strategy's first child; MinMaxMinDist reached 1.000016 at iteration 3,
+and five strategies in a row stagnated on it. Milestone 2's fixes worked: the errors of SEARCH texts said
+why, every failed selection (10) ended with a working child at its next attempt, and descriptions that
+compare fell from 45 of 60 to 16 (most still starting "This version"). One analysis took a record to be
+any gain above 0: the strategy prompt now states $\tau$ in its rule for replacing a strategy.
+
 ---
 
 ## Phase 4: judging, the archive and the strategy prompt
@@ -845,9 +860,14 @@ Each with a proposed answer and the step where it is settled.
 
 **P1. The direction cap** (step 3.6). D13 leaves its value open. Proposed: 1,500 characters, about one
 paragraph, so that the direction stays a direction and not a second program description.
+*Settled at step 3.6:* as proposed, as the strategies section's `direction_cap`, beside
+`strategy_max_chars` (20,000); both are checked on the reply's text, before any of its code runs, and the
+strategy prompt states them.
 
 **P2. The time limits of a strategy's calls** (step 3.1). D10 leaves them open. Proposed: 5 s per `select`,
 1 s per `observe`, and 60 s for a whole replay; the trial of D32 uses the same limits.
+*Settled at step 3.1:* as proposed, as the strategies section's `select_timeout`, `observe_timeout` and
+`replay_timeout`; loading a strategy, its worker's start included, may take 60 s.
 
 **P3. The bandit's algorithm** (step 6.6). D20 leaves it open. Proposed: discounted UCB (each past reward
 multiplied by a factor, for example 0.9, at every new iteration of the run), simple and deterministic, so
@@ -857,6 +877,8 @@ runs repeat with one worker.
 when the best score is within $10^{-4}$ of 0.
 
 **P5. The trial's size** (step 3.6). D32 says "several" `select` calls. Proposed: 5.
+*Settled at step 3.6:* 5. The worker that passes the trial is the one deployed: its strategy has
+already made the trial's five draws.
 
 **P6. The solution containers' limits** (step 1.2). D10 puts solutions in their evaluator's container,
 built from skydiscover's `Dockerfile`, but does not say with which limits. Proposed: no network and

@@ -4,10 +4,10 @@ import math
 import unittest
 from dataclasses import replace
 
-from fakes import solution_with_score
+from fakes import solution_with_score, view_of
 
 from my_evox.records import Result, Status
-from my_evox.store import SolutionInView, Store
+from my_evox.store import Store
 
 
 class StoreTest(unittest.TestCase):
@@ -46,14 +46,15 @@ class StoreTest(unittest.TestCase):
         self.assertIsNone(store.best())
         self.assertEqual(store.best_score(), -math.inf)
 
-    def test_the_view_lists_ok_solutions_only(self) -> None:
+    def test_working_lists_ok_solutions_only(self) -> None:
         store = Store()
         working = solution_with_score(0.5)
         store.add(working)
         for status in (Status.FAILED, Status.INVALID, Status.TIMEOUT, Status.ERROR):
             store.add(replace(solution_with_score(None), result=Result.failure(status, "no")))
-        expected = (SolutionInView(working.id, 0.5, working.code),)
-        self.assertEqual(store.view(), expected)
+        self.assertEqual(store.working(), [working])
+        self.assertEqual([entry.id for entry in view_of(store).working()], [working.id])
+        self.assertEqual(len(view_of(store).solutions), 5)
 
     def test_counts_by_status_leave_out_the_missing_ones(self) -> None:
         store = Store()

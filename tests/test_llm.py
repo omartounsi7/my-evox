@@ -95,6 +95,20 @@ class RequestTest(unittest.TestCase):
         model = OpenAICompatibleLLM(replace(SETTINGS, price_input=None))
         self.assertIsNone(model.cost(LLMReply("hi", "test-model", 1000, 200, 0.1)))
 
+    def test_a_conversation_sends_its_earlier_turns_in_order(self) -> None:
+        """A strategy's repair (D34): the request, the reply, then the repair message."""
+        model = OpenAICompatibleLLM(SETTINGS)
+        prompt = Prompt(system="s", user="u1").followed_by("r1", "u2")
+        with mock.patch.object(
+            model.client.chat.completions, "create", return_value=reply_with("hi")
+        ) as create:
+            model.complete(prompt)
+        roles = [
+            (message["role"], message["content"]) for message in create.call_args.kwargs["messages"]
+        ]
+        expected = [("system", "s"), ("user", "u1"), ("assistant", "r1"), ("user", "u2")]
+        self.assertEqual(roles, expected)
+
     def test_an_empty_reply_is_an_error(self) -> None:
         with self.assertRaisesRegex(LLMError, "the reply is empty"):
             self.ask(SETTINGS, reply_with(None))

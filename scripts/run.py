@@ -3,11 +3,12 @@
 Usage:
     python scripts/run.py INITIAL_PROGRAM EVALUATION_FOLDER --config PROBLEM_FILE
         --iterations N [--output FOLDER] [--seed S] [--unsafe-local-evaluation]
+        [--unsafe-local-strategies]
 
 The evaluation folder holds the problem's evaluator, in skydiscover's container protocol (a
-Dockerfile and an evaluate.sh). Every child is evaluated in a container built from it, so Docker
-must be installed and running. The run folder defaults to runs/<problem name>_<date>_<time>; it
-must not already hold a run.
+Dockerfile and an evaluate.sh). Every child is evaluated in a container built from it, and every
+strategy runs in a container of its own (D10), so Docker must be installed and running. The run
+folder defaults to runs/<problem name>_<date>_<time>; it must not already hold a run.
 
 Example, from the repository root:
     python scripts/run.py problems/circle_packing/initial_program.py
@@ -23,18 +24,19 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from my_evox.containers import ContainerError, ContainerRunner
+from my_evox.containers import ContainerError, ContainerRunner, DockerWorkers
 from my_evox.evaluator import Evaluator, LocalRunner, Runner
 from my_evox.llm import Ensemble, MissingKeyError
 from my_evox.loop import RunError, run
 from my_evox.problem import Problem, ProblemError
 from my_evox.records import format_score
 from my_evox.store import Store
+from my_evox.strategy_handle import LocalWorkers, WorkerLauncher
 
-# Shown when programs are evaluated without the container
+# Shown when the code the models write runs without a container: the flag's name goes first
 UNSAFE_WARNING = (
-    "WARNING: --unsafe-local-evaluation: the programs the LLM writes run as plain processes, "
-    "with your files, your network and your environment variables (API keys included). "
+    "WARNING: {flag}: the code the models write runs as plain processes, with your files, "
+    "your network and your environment variables (API keys included). "
     "Use it for tests and trusted code only."
 )
 
@@ -68,6 +70,11 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
         action="store_true",
         help="run the evaluator's evaluator.py as a plain process, without Docker (tests only)",
     )
+    parser.add_argument(
+        "--unsafe-local-strategies",
+        action="store_true",
+        help="run the strategies' workers as plain processes, without Docker (tests only)",
+    )
     return parser.parse_args(arguments)
 
 
@@ -85,14 +92,24 @@ def make_runner(problem: Problem, unsafe_local: bool, run_id: str) -> Runner:
     """Return what runs the problem's evaluator: its container, labelled with the run's id,
     unless the unsafe local one is asked for. Raises ContainerError if Docker fails."""
     if unsafe_local:
-        print(UNSAFE_WARNING, file=sys.stderr)
+        print(UNSAFE_WARNING.format(flag="--unsafe-local-evaluation"), file=sys.stderr)
         return LocalRunner(problem)
     print("Starting the evaluator's container...")
     return ContainerRunner.start(problem, run_id)
 
 
+def make_workers(unsafe_local: bool, run_id: str) -> WorkerLauncher:
+    """Return what starts the strategies' workers: containers labelled with the run's id, unless
+    the unsafe local subprocesses are asked for. Raises ContainerError if Docker fails."""
+    if unsafe_local:
+        print(UNSAFE_WARNING.format(flag="--unsafe-local-strategies"), file=sys.stderr)
+        return LocalWorkers()
+    return DockerWorkers.start(run_id)
+
+
 def run_problem(problem: Problem, parsed: argparse.Namespace, output: Path, seed: int) -> Store:
-    """Run the problem with its runner, whose containers are removed however the run ends."""
+    """Run the problem with its runner and its strategies' workers, whose containers are
+    removed however the run ends."""
     # The models of the two roles (D5), each an ensemble of one model or more
     llm = problem.llm
     solution_models = Ensemble.from_settings(llm.solution, llm.max_failures_in_a_row)
@@ -102,7 +119,13 @@ def run_problem(problem: Problem, parsed: argparse.Namespace, output: Path, seed
     with make_runner(problem, parsed.unsafe_local_evaluation, run_id) as runner:
         evaluator = Evaluator(runner)
         models = (solution_models, strategy_models)
-        return run(problem, *models, evaluator, parsed.iterations, output, seed, run_id)
+        workers = make_workers(parsed.unsafe_local_strategies, run_id)
+        try:
+            return run(
+                problem, *models, evaluator, parsed.iterations, output, seed, run_id, workers
+            )
+        finally:
+            workers.close()
 
 
 def main(arguments: list[str]) -> int:

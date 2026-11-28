@@ -26,8 +26,9 @@ dev = [
 ]
 
 [tool.setuptools.package-data]
-# The built-in strategies' code, read as text and run like a strategy the strategy model writes
-my_evox = ["builtin_strategies/*.py"]
+# The built-in strategies' code, read as text and run like a strategy the strategy model writes;
+# the strategy image's Dockerfile
+my_evox = ["builtin_strategies/*.py", "strategy_image/Dockerfile"]
 
 [tool.setuptools.packages.find]
 # Tells setuptools that the package lives inside the src folder

@@ -41,6 +41,16 @@ in YAML, holds the rest. For now it holds:
                                              #   W children set a record above tau (D25)
       threshold: 0.0                         # tau: the smallest gain counted as progress,
                                              #   in score units, 0 or more
+      select_timeout: 5                      # optional: seconds one select may take (5)
+      observe_timeout: 1                     # optional: seconds one observe may take (1)
+      replay_timeout: 60                     # optional: seconds the replay of the history
+                                             #   may take, when a strategy is deployed (60)
+      initial_strategy: random               # optional: the built-in that starts the run,
+                                             #   random (the paper's) or weighted (D17)
+      direction_cap: 1500                    # optional: the longest direction, in characters
+                                             #   (D13); a longer one fails its checks (1500)
+      strategy_max_chars: 20000              # optional: the longest strategy code, in
+                                             #   characters (D32; 20000)
     prompt:                                  # optional
       max_result_chars: 2000                 # each result shown in a prompt is cut to this
       max_chars: 60000                       # the solution prompt's budget, both messages:
@@ -89,6 +99,12 @@ SHARED_MODEL_KEYS = frozenset(
 # The beginnings of the names of OpenAI's reasoning models, which refuse max_tokens and need
 # max_completion_tokens (as openevolve and my-evolve guess them)
 REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gpt-oss")
+# The optional time limits of the strategies section
+TIMEOUT_KEYS = ("select_timeout", "observe_timeout", "replay_timeout")
+# The built-in strategies a run can start with (D17)
+INITIAL_STRATEGIES = ("random", "weighted")
+# The optional length limits of the strategies section
+LENGTH_KEYS = ("direction_cap", "strategy_max_chars")
 
 
 class ProblemError(ValueError):
@@ -162,12 +178,23 @@ class PromptSettings:
 
 @dataclass(frozen=True)
 class StrategySettings:
-    """How strategies are judged (D25)."""
+    """How strategies are judged (D25), and how long their calls may take (D10)."""
 
     # W: how many of a strategy's last children the stagnation test looks at
     window: int
     # tau: the smallest gain that counts as progress, in score units
     threshold: float
+    # The time limits of one select, one observe, and the whole replay of the history, in
+    # seconds (the plan's P2): past one, the strategy's worker is killed and the call fails
+    select_timeout: float = 5.0
+    observe_timeout: float = 1.0
+    replay_timeout: float = 60.0
+    # The built-in strategy that starts the run: "random", the paper's, or "weighted" (D17)
+    initial_strategy: str = "random"
+    # The longest direction and the longest strategy code, in characters (D13, D32; the plan's
+    # P1): a strategy over either fails its checks
+    direction_cap: int = 1500
+    strategy_max_chars: int = 20_000
 
 
 @dataclass(frozen=True)
@@ -366,10 +393,26 @@ def build_prompt(section: Any) -> PromptSettings:
 def build_strategies(section: Any) -> StrategySettings:
     """Return the settings of the strategies section, checked."""
     where = "the strategies section"
-    strategies = checked_section(section, where, required={"window", "threshold"})
+    optional = {*TIMEOUT_KEYS, *LENGTH_KEYS, "initial_strategy"}
+    strategies = checked_section(
+        section, where, required={"window", "threshold"}, optional=optional
+    )
+    # Only the optional keys the file gives; StrategySettings has the defaults of the others.
+    given: dict[str, Any] = {
+        key: checked_positive_number(strategies, key, where)
+        for key in TIMEOUT_KEYS
+        if key in strategies
+    }
+    for key in LENGTH_KEYS:
+        if key in strategies:
+            given[key] = checked_positive_integer(strategies, key, where)
+    if "initial_strategy" in strategies:
+        choices = INITIAL_STRATEGIES
+        given["initial_strategy"] = checked_choice(strategies, "initial_strategy", choices, where)
     return StrategySettings(
         window=checked_positive_integer(strategies, "window", where),
         threshold=checked_number_at_least_zero(strategies, "threshold", where),
+        **given,
     )
 
 

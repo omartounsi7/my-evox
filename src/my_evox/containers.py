@@ -1,14 +1,20 @@
-"""Evaluator containers: every solution is evaluated in its problem's Docker container (D3, D10).
+"""Docker containers, for all the LLM-written code of a run (D3, D10).
 
-The problem's image is built from its evaluator folder (skydiscover's container protocol: a
-Dockerfile, and an evaluate.sh that receives a program's path and prints JSON) the first time it
-is needed, and tagged with a hash of the folder, so that a changed folder gets a new image. A run
-starts one long-lived container from it. Each child is copied into the container's /tmp and
-evaluated there by evaluate.sh, as skydiscover does, within the problem's time limit.
+Solutions: the problem's image is built from its evaluator folder (skydiscover's container
+protocol: a Dockerfile, and an evaluate.sh that receives a program's path and prints JSON) the
+first time it is needed, and tagged with a hash of the folder, so that a changed folder gets a
+new image. A run starts one long-lived container from it. Each child is copied into the
+container's /tmp and evaluated there by evaluate.sh, as skydiscover does, within the problem's
+time limit.
 
-The container has no network, a read-only file system except /tmp, limits on memory and
-processes, and no privileges, so that whatever the solution model's code does stays inside it.
-Every container is labelled with the run's id. The run removes all of them when it stops, and at
+Strategies: each strategy's worker runs in a container of its own, from an image holding Python
+and its standard library only (strategy_image/), with the my_evox package mounted read-only. The
+container lives as long as the worker, which talks to the run through its standard input and
+output, and is removed when the worker ends.
+
+Every container has no network, a read-only file system except /tmp, limits on memory and
+processes, and no privileges, so that whatever the models' code does stays inside it. Every
+container is labelled with the run's id. The run removes all of them when it stops, and at
 start-up removes any left by an earlier session of the same run, so that none outlives its run.
 """
 
@@ -21,7 +27,14 @@ from pathlib import Path
 
 from my_evox.evaluator import Runner, RunOutput
 from my_evox.problem import Problem
+from my_evox.strategy_handle import WorkerLauncher
 
+# The strategy image's folder and name, and its containers' limits: my-evolve's (D10)
+STRATEGY_IMAGE_FOLDER = Path(__file__).parent / "strategy_image"
+STRATEGY_REPOSITORY = "my-evox-strategy"
+STRATEGY_MEMORY_LIMIT = "1g"
+STRATEGY_MAX_PROCESSES = 64
+STRATEGY_TMP_SIZE = "64m"
 # The images' name; each problem's tag is a hash of its evaluator folder
 IMAGE_REPOSITORY = "my-evox-evaluator"
 # The label that marks a run's containers, so that all of them can be found and removed
@@ -51,6 +64,52 @@ MAX_DOCKER_OUTPUT = 3000
 
 class ContainerError(Exception):
     """Raised when Docker is missing, stopped, or cannot do what is asked; the message says how."""
+
+
+class DockerWorkers(WorkerLauncher):
+    """Runs each strategy's worker in a container of its own (D10), with my-evolve's limits:
+    1 GB of memory without swap, one CPU, 64 processes."""
+
+    def __init__(self, image: str, run_id: str) -> None:
+        # The strategy image, and the run's id, which labels the containers
+        self.image: str = image
+        self.run_id: str = run_id
+
+    @classmethod
+    def start(cls, run_id: str) -> "DockerWorkers":
+        """Build the strategy image if needed. Raises ContainerError if Docker is missing or
+        stopped, or if the image does not build."""
+        check_docker_running()
+        return cls(ensure_image(STRATEGY_IMAGE_FOLDER, STRATEGY_REPOSITORY), run_id)
+
+    def command(self, name: str) -> list[str]:
+        """Return the docker run command of a worker in a new container called name."""
+        package_folder = Path(__file__).resolve().parent
+        isolation = [
+            "--network", "none",
+            "--read-only",
+            "--tmpfs", f"/tmp:size={STRATEGY_TMP_SIZE}",
+            "--memory", STRATEGY_MEMORY_LIMIT,
+            "--memory-swap", STRATEGY_MEMORY_LIMIT,
+            "--cpus", "1",
+            "--pids-limit", str(STRATEGY_MAX_PROCESSES),
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--user", "65534:65534",
+        ]  # fmt: skip
+        mount = f"type=bind,source={package_folder},target=/app/my_evox,readonly"
+        # The docker client passes no signal on to the container: Ctrl+C stops the run only.
+        command = ["docker", "run", "--rm", "--interactive", "--sig-proxy=false", "--name", name]
+        command += ["--label", f"{RUN_LABEL}={self.run_id}", *isolation, "--mount", mount]
+        return [*command, self.image, "python", "-m", "my_evox.strategy_worker"]
+
+    def stop(self, name: str) -> None:
+        """Kill the worker's container: killing the docker client alone would leave it running."""
+        docker(["kill", name], DOCKER_COMMAND_SECONDS)
+
+    def close(self) -> None:
+        """Remove every container of the run that is still there."""
+        remove_run_containers(self.run_id)
 
 
 class ContainerRunner(Runner):
@@ -158,15 +217,16 @@ def check_docker_running() -> None:
         raise ContainerError(f"Docker is not running; start it. Docker said: {tail(info)}")
 
 
-def ensure_image(folder: Path) -> str:
-    """Build the image of an evaluator folder unless it exists, and return its tag.
+def ensure_image(folder: Path, repository: str = IMAGE_REPOSITORY) -> str:
+    """Build the image of a folder holding a Dockerfile unless it exists, and return its tag:
+    the repository's name and the folder's hash.
 
     Raises ContainerError if the build fails.
     """
-    tag = f"{IMAGE_REPOSITORY}:{folder_hash(folder)}"
+    tag = f"{repository}:{folder_hash(folder)}"
     if docker(["image", "inspect", tag], DOCKER_COMMAND_SECONDS).returncode == 0:
         return tag
-    print(f"Building the evaluator's image {tag} from {folder}; the first time takes minutes...")
+    print(f"Building the image {tag} from {folder}; the first time takes minutes...")
     built = docker(["build", "--tag", tag, str(folder)], BUILD_SECONDS)
     if built.returncode != 0:
         raise ContainerError(f"building the image of {folder} failed:\n{tail(built)}")

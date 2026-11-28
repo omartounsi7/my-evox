@@ -1,6 +1,7 @@
 """Stand-ins the tests use in place of the real building blocks: the toy problem, solutions,
 and a model that replies with texts written in advance."""
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from my_evox.evaluator import Evaluator, LocalRunner
@@ -8,6 +9,8 @@ from my_evox.llm import CHECK_PROMPT, LLM, LLMError, LLMReply
 from my_evox.problem import Problem
 from my_evox.prompt import Prompt
 from my_evox.records import Result, Solution, Status, new_id
+from my_evox.store import Store
+from my_evox.view import RunFacts, StrategyFacts, View
 
 # The toy problem's folder: solve() returns a number, scored as that number divided by 10
 TOY = Path(__file__).parent / "toy"
@@ -43,6 +46,19 @@ def solution_with_score(score: float | None, iteration: int = 1) -> Solution:
     )
 
 
+# The facts of a view for the tests that do not look at them: the first iteration of ten, and a
+# strategy just deployed with W = 2
+RUN_FACTS = RunFacts(
+    iteration=1, iterations_left=10, best_score=0.0, iterations_since_record=0, active_strategies=1
+)
+STRATEGY_FACTS = StrategyFacts(iterations=0, in_warm_up=True, records=0, children_until_retired=2)
+
+
+def view_of(store: Store) -> View:
+    """Return the view of a store, with the facts above."""
+    return store.view(RUN_FACTS, STRATEGY_FACTS)
+
+
 class FakeLLM(LLM):
     """An LLM that returns replies written in advance, in order, and remembers the prompts.
 
@@ -53,7 +69,7 @@ class FakeLLM(LLM):
 
     def __init__(
         self,
-        replies: list[str | Exception],
+        replies: Sequence[str | Exception],
         name: str = "fake-model",
         price_input: float | None = None,
         price_output: float | None = None,
@@ -98,7 +114,7 @@ class EvolvedSearchStrategy:
         pass
 
     def select(self, view):
-        best = max(view, key=lambda solution: solution.score)
+        best = max(view.working(), key=lambda solution: solution.score)
         return Selection(best.id, "refine", [])
 """
 
