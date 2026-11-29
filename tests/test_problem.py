@@ -224,6 +224,24 @@ class ProblemTest(unittest.TestCase):
         with self.assertRaisesRegex(ProblemError, "'rank_temperature' in the strategies"):
             self.load_text(text.replace("rank_temperature: 2.5", "rank_temperature: 0"))
 
+    def test_the_round_robin_unless_the_bandit_is_set(self) -> None:
+        """D20's two schedulers."""
+        self.assertEqual(self.load_text(VALID_FILE).strategies.scheduler, "round_robin")
+        line = "  tau_relative: 0.5" + chr(10)
+        text = VALID_FILE.replace(line, line + "  scheduler: bandit" + chr(10))
+        self.assertEqual(self.load_text(text).strategies.scheduler, "bandit")
+        with self.assertRaisesRegex(ProblemError, "'scheduler' in the strategies"):
+            self.load_text(text.replace("scheduler: bandit", "scheduler: lottery"))
+
+    def test_one_active_strategy_unless_set(self) -> None:
+        """D19's K: 1, EvoX's scheme."""
+        self.assertEqual(self.load_text(VALID_FILE).strategies.active_strategies, 1)
+        line = "  tau_relative: 0.5\n"
+        text = VALID_FILE.replace(line, f"{line}  active_strategies: 3\n")
+        self.assertEqual(self.load_text(text).strategies.active_strategies, 3)
+        with self.assertRaisesRegex(ProblemError, "'active_strategies' in the strategies"):
+            self.load_text(text.replace("active_strategies: 3", "active_strategies: 0"))
+
     def test_directions_are_evolved_unless_set(self) -> None:
         """D4's ablations: static, or none."""
         self.assertEqual(self.load_text(VALID_FILE).strategies.directions, "evolved")

@@ -824,6 +824,21 @@ each on its own, with their replacements written in the background.
 Circle packing, 50 iterations, $K = 2$, round-robin then bandit. Look at how the two directions differ and
 how the iterations are shared.
 
+**What it showed.** Both runs with `claude-haiku-5-5`, 3 workers each, run at the same time: $0.20 and
+$0.22, 8 strategies each, every one passing its checks at its first attempt. The bandit run reached
+1.000373, a sum of 2.635983, the best known packing of 26 circles; the round-robin run 0.998991 (2.6323).
+In the round-robin run, written one after the other, the active strategies complemented each other:
+strategy 3 saw that "every solution so far sits at sum 2.61799" and left the row layouts, setting the
+record of iteration 22; strategy 4 stayed in that new basin, and strategy 5 recombined packings from it.
+Both runs, on their own, wrote a recombination strategy (5) and a "move the weakest circles" one (7). But
+the bandit run's strategies came and went in pairs (1 and 2, 3 and 4, 6 and 7), warming up together and
+judged together, so the bandit chose only 5 of its 50 iterations: the runs say nothing yet of bandit
+against round-robin. Strategies 1 and 2, written at the same time without seeing each other, had nearly
+the same direction. The two runs side by side shared the CPU: evaluations took 80 s and 182 s at the
+median (13.5 s in Milestone 5), and one hit the 360 s timeout. Fixes: only one strategy is in its warm-up
+at a time (D21's "as built"); a gain within rounding noise of 0 (about 1e-15) is 0, so that no strategy
+scores "-0.000000".
+
 ---
 
 ## Phase 7: ALE-Bench-Lite
@@ -902,6 +917,12 @@ strategy prompt states them.
 **P3. The bandit's algorithm** (step 6.6). D20 leaves it open. Proposed: discounted UCB (each past reward
 multiplied by a factor, for example 0.9, at every new iteration of the run), simple and deterministic, so
 runs repeat with one worker.
+*Settled at step 6.6:* as proposed, as `scheduler: bandit` (the default is `round_robin`): at every
+reward, every strategy's past rewards and counts are multiplied by 0.9; the strategy of highest discounted
+mean reward plus UCB1's term $\sqrt{2 \ln n / n_s}$ ($n$ the discounted count of all, $n_s$ its own) is
+served, one without a reward first; strategies in warm-up still come first. An error, not the program's
+fault, gives no reward; a skipped iteration none either. A continued run rebuilds the rewards from the
+stored children.
 
 **P4. $\tau$'s absolute floor** (step 4.2). D25 says "small". Proposed: $10^{-6}$, so that it matters only
 when the best score is within $10^{-4}$ of 0.

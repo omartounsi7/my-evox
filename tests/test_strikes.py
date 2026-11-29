@@ -13,8 +13,8 @@ from test_loop import RAISES, toy_reply
 from toy_runs import ToyRunTest
 
 from my_evox.llm import LLMError
-from my_evox.loop import TRIAL_SELECTS
 from my_evox.store import Store
+from my_evox.writing import TRIAL_SELECTS
 
 # The two failures that make the random strategy stagnate, the second a different program
 STAGNATING = [RAISES, toy_reply("raise ValueError('none either')")]

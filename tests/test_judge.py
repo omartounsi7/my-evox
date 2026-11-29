@@ -33,6 +33,13 @@ class GainTest(unittest.TestCase):
     def test_a_failed_child_gains_minus_infinity(self) -> None:
         self.assertEqual(gain_of(None, 0.5), -math.inf)
 
+    def test_rounding_noise_is_no_gain(self) -> None:
+        """Milestone 6: the best packing again, its score differing by about 1e-15."""
+        best = 2.635983082281678 / 2.635
+        self.assertEqual(gain_of(best - 2e-15, best), 0.0)
+        self.assertEqual(gain_of(1000.0 + 1e-7, 1000.0), 0.0)
+        self.assertGreater(gain_of(best + 1e-8, best), 0.0)
+
 
 class ScoreTest(unittest.TestCase):
     """D24's J, the run's best score being 0.5 when the strategy is deployed: w(0.5) is

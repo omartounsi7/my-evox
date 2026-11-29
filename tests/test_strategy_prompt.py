@@ -138,40 +138,73 @@ class SystemMessageTest(unittest.TestCase):
         self.assertNotIn("starv", SYSTEM)
 
 
+def made_up_run() -> tuple[Store, StrategyRecord, StrategyRecord]:
+    """Return the store of the made-up run, and its two strategies: strategy 1, retired, and
+    strategy 2, which has just stagnated."""
+    solutions = made_up_population()
+    _, a, _, _, d, _ = solutions
+    store = Store()
+    for solution in solutions:
+        store.add(solution)
+    # The best solution's results say what its score means (Milestone 1)
+    store.solutions[d.id] = replace(d, result=Result.ok(0.503, metrics={"value": 5.03}))
+    s1 = StrategyRecord(
+        "s1",
+        1,
+        "retired",
+        "class EvolvedSearchStrategy:\n    pass\n",
+        "Refine the best.",
+        "An analysis.",
+        score=0.42,
+        reason="stagnated",
+        champion={"id": a.id, "score": 0.5, "new_best": True},
+    )
+    s2 = replace(
+        s1,
+        id="s2",
+        number=2,
+        status="active",
+        code="class EvolvedSearchStrategy:\n    pass  # 2\n",
+        direction="Diverge.",
+        score=0.01,
+        champion={"id": d.id, "score": 0.503, "new_best": True},
+    )
+    return store, s1, s2
+
+
 class UserMessageTest(unittest.TestCase):
     def test_the_exact_text_for_a_made_up_run(self) -> None:
-        solutions = made_up_population()
-        _, a, _, _, d, _ = solutions
-        store = Store()
-        for solution in solutions:
-            store.add(solution)
-        # The best solution's results say what its score means (Milestone 1)
-        store.solutions[d.id] = replace(d, result=Result.ok(0.503, metrics={"value": 5.03}))
-        s1 = StrategyRecord(
-            "s1",
-            1,
-            "retired",
-            "class EvolvedSearchStrategy:\n    pass\n",
-            "Refine the best.",
-            "An analysis.",
-            score=0.42,
-            reason="stagnated",
-            champion={"id": a.id, "score": 0.5, "new_best": True},
-        )
-        s2 = replace(
-            s1,
-            id="s2",
-            number=2,
-            status="active",
-            code="class EvolvedSearchStrategy:\n    pass  # 2\n",
-            direction="Diverge.",
-            score=0.01,
-            champion={"id": d.id, "score": 0.503, "new_best": True},
-        )
+        store, s1, s2 = made_up_run()
         run = run_of(store, 5, 3, {"s1": 1, "s2": 2})
         prompt = strategy_prompt.build(SYSTEM, toy_problem(), run, s2, [s1])
         self.assertEqual(prompt.system, SYSTEM)
         self.assertEqual(prompt.user, EXPECTED_USER_MESSAGE)
+
+    def test_the_active_strategies_with_several_active(self) -> None:
+        """K = 2, both strategies of the made-up run active as a third is written for an empty
+        slot: strategy 1 chose 1 of the run's last 3 children, strategy 2 the other 2."""
+        store, s1, s2 = made_up_run()
+        s1 = replace(s1, status="active", reason=None)
+        run = replace(run_of(store, 5, 3, {"s1": 1, "s2": 2}), actives=(s1, s2))
+        toy = toy_problem()
+        problem = replace(toy, strategies=replace(toy.strategies, active_strategies=2))
+        prompt = strategy_prompt.build(SYSTEM, problem, run, s2, [s1])
+        expected = (
+            "- 0.100000: The initial program.\n\n"
+            "# Active strategies\n"
+            "## Strategy 1\n"
+            "Direction: Refine the best.\n"
+            "Score: 0.420000; share of the run's last 3 iterations: 33%\n"
+            "## Strategy 2\n"
+            "Direction: Diverge.\n"
+            "Score: 0.010000; share of the run's last 3 iterations: 67%\n"
+            "Write a direction that complements theirs instead of repeating them.\n\n"
+            "# Strategy to revise\n"
+        )
+        self.assertIn(expected, prompt.user)
+        # With K = 1, the same run shows no such block.
+        alone = strategy_prompt.build(SYSTEM, toy_problem(), run, s2, [s1])
+        self.assertNotIn("# Active strategies", alone.user)
 
     def test_the_initial_strategy_revised_before_any_record(self) -> None:
         """No champion, no record, no other strategy; the direction is "none"."""

@@ -44,6 +44,11 @@ in YAML, holds the rest. For now it holds:
       window: 5                              # W: a strategy stagnates when none of its last
                                              #   W children set a record (D25); 10% of the
                                              #   run's iterations if absent
+      active_strategies: 1                   # K: the strategies active at once, sharing the
+                                             #   pool (D19; 1, EvoX's scheme)
+      scheduler: round_robin                 # optional: round_robin, or bandit, which gives
+                                             #   more iterations to the strategies whose recent
+                                             #   children ranked higher (D20; round_robin)
       warm_up: 5                             # n_min: a new strategy's first iterations (D20);
                                              #   none is written when fewer remain (D25); W
       tau_relative: 0.01                     # tau, the smallest gain that is a record: this
@@ -129,8 +134,13 @@ EVOLVED = "evolved"
 STATIC = "static"
 NO_DIRECTION = "none"
 DIRECTION_SETTINGS = (EVOLVED, STATIC, NO_DIRECTION)
+# Which active strategy chooses each iteration after the warm-ups (D20): they take turns, or a
+# bandit gives more to those whose recent children did well
+ROUND_ROBIN = "round_robin"
+BANDIT = "bandit"
+SCHEDULERS = (ROUND_ROBIN, BANDIT)
 # The strategies section's keys holding whole numbers of at least 1, and its tau keys
-COUNT_KEYS = ("window", "warm_up", "direction_cap", "strategy_max_chars")
+COUNT_KEYS = ("active_strategies", "window", "warm_up", "direction_cap", "strategy_max_chars")
 TAU_KEYS = ("tau_relative", "tau_floor")
 
 
@@ -210,6 +220,11 @@ class StrategySettings:
     # W: how many of a strategy's last children the stagnation test looks at; None for 10% of
     # the run's iterations
     window: int | None = None
+    # K: the strategies active at once, sharing one pool of solutions (D19); 1 is EvoX's scheme
+    active_strategies: int = 1
+    # Which active strategy chooses each iteration after the warm-ups (D20): "round_robin" or
+    # "bandit"
+    scheduler: str = ROUND_ROBIN
     # n_min: a new strategy's first iterations (D20); no strategy is written when fewer remain
     # (D25). None for W
     warm_up: int | None = None
@@ -457,7 +472,7 @@ def build_strategies(section: Any) -> StrategySettings:
     out."""
     where = "the strategies section"
     keys = {*COUNT_KEYS, *TAU_KEYS, *TIMEOUT_KEYS, "initial_strategy", "score_clipping"}
-    keys.update({"rank_temperature", "directions"})
+    keys.update({"rank_temperature", "directions", "scheduler"})
     strategies = checked_section(section, where, required=set(), optional=keys)
     given = {key: checked_strategy_value(strategies, key, where) for key in strategies}
     return StrategySettings(**given)
@@ -475,6 +490,8 @@ def checked_strategy_value(strategies: dict[str, Any], key: str, where: str) -> 
         return checked_flag(strategies, key, where)
     if key == "directions":
         return checked_choice(strategies, key, DIRECTION_SETTINGS, where)
+    if key == "scheduler":
+        return checked_choice(strategies, key, SCHEDULERS, where)
     return checked_choice(strategies, key, INITIAL_STRATEGIES, where)
 
 

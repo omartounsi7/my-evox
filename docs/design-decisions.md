@@ -386,6 +386,9 @@ Which strategy an iteration belongs to (scheduling, D20) is separate from how ma
   $r_i \in [0, 1]$, the fraction of working solutions it beats; $r_i = 0$ for a failed child.
   *Why:* a strategy cannot inflate it by choosing weak parents (they give low-ranked children), and it
   does not depend on the scale of scores.
+- **As built** (steps 6.1, 6.6): `scheduler.py`. A strategy's warm-up counts the iterations it chose,
+  retries included; strategies in warm-up take turns in slot order. The round-robin serves the next
+  strategy after the last served, in slot order; the bandit is discounted UCB (the plan's P3).
 
 ### D21. Sequential start
 At the start only the initial strategy exists: $K$ copies of it would be identical, and $K - 1$ strategies
@@ -397,6 +400,16 @@ written at the first iteration would be written blind and alike. So:
 
 The other strategies are written in the background while the initial strategy runs (D22). With $K = 1$,
 nothing changes.
+- **As built** (steps 6.1, 6.4): an empty slot is filled only once no active strategy is in its
+  warm-up, and only one strategy is written at a time, so that each new strategy warms up before the
+  next is written. A slot filled at the start has no strategy that just ended: the strategy to revise
+  and the inspirations are all drawn (D28).
+- **As built** (after Milestone 6): the same rule holds for every slot, not only at the start: a
+  retired strategy's slot is filled, and a strategy written in the background joins, only once no
+  active strategy is in its warm-up. In Milestone 6's bandit run two strategies were deployed
+  together, warmed up together, were judged in the same pass and were replaced together, for the
+  whole run: the bandit chose 5 of its 50 iterations, the others going to warm-ups. A slot can now
+  stay empty for up to $n_{\min}$ iterations.
 
 ### D22. Writing strategies in the background
 The run never pauses while a strategy can work. Strategies are written by a thread of their own, beside the
@@ -411,6 +424,12 @@ workers.
   of the run, when no replacement is written (D25), it keeps running to the end.
 - The strategy prompt is a snapshot of the population when it is built; records made meanwhile are seen by
   the next one. Only wall time changes; the budget does not.
+- **As built** (step 6.3): `writing.py` writes a strategy on a snapshot of the solutions and of the
+  trial's view, its models drawn with a generator of its own; it returns every attempt, which the main
+  thread records, so that the main thread alone writes the run folder. A strategy written in the
+  background observes the children stored meanwhile before it joins. A run whose iterations are done
+  does not wait for a strategy still being written. With $K = 1$, starvation is not tested at all: a
+  skipped iteration, without a child, would otherwise count against the only strategy.
 
 ---
 

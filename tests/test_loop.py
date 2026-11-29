@@ -14,12 +14,13 @@ from fakes import GREEDY_STRATEGY, TOY, FakeLLM, strategy_reply, toy_problem, vi
 from toy_runs import ToyRunTest
 
 from my_evox.llm import Ensemble, LLMError
-from my_evox.loop import TRIAL_SELECTS, RunError
+from my_evox.loop import RunError
 from my_evox.problem import Problem
 from my_evox.records import Solution, Status
 from my_evox.run_folder import load_strategies
 from my_evox.strategies import random_strategy_code
 from my_evox.strategy_loader import load_strategy, replay_and_check
+from my_evox.writing import TRIAL_SELECTS
 
 
 def toy_reply(body: str, before: str = "") -> str:

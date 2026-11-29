@@ -54,19 +54,24 @@ class Archive:
         return sorted(with_records, key=lambda entry: -(entry.score or 0.0)) + without
 
     def draw_origins(
-        self, ended: StrategyRecord, rng: random.Random, temperature: float
+        self, ended: StrategyRecord | None, rng: random.Random, temperature: float
     ) -> tuple[StrategyRecord, list[StrategyRecord]]:
         """Draw the strategy to revise (D27), and up to INSPIRATION_STRATEGIES others (D28):
         ended, the strategy that just ended, if it is not the parent, then draws by the same
-        weights among the other candidates, without replacement.
+        weights among the other candidates, without replacement. With no strategy just ended
+        (an empty slot filled), every one shown is drawn.
 
         ended is shown as it ended, its reason set: it stands for its own entry.
         """
-        candidates = [ended if entry.id == ended.id else entry for entry in self.candidates()]
+        ended_id = ended.id if ended is not None else None
+        candidates = [
+            ended if ended is not None and entry.id == ended_id else entry
+            for entry in self.candidates()
+        ]
         weights = rank_weights(candidates, temperature)
         parent = draw(candidates, weights, rng, 1)[0]
-        shown = [ended] if ended.id != parent.id else []
-        taken = {parent.id, ended.id}
+        shown = [ended] if ended is not None and ended.id != parent.id else []
+        taken = {parent.id, ended_id}
         others = [entry for entry in candidates if entry.id not in taken]
         count = INSPIRATION_STRATEGIES - len(shown)
         return parent, shown + draw(others, weights, rng, count)

@@ -40,12 +40,12 @@ for.{intro_direction}
 # How the search works
 - Each iteration, the active strategy picks a parent, inspirations and a change size; the
   solution LLM writes one child from them; the child is evaluated and stored.
-- One strategy is active at a time, and every solution of the run is in one pool.
+- {portfolio}
 - A new strategy is judged once it has {window} children. It is replaced when none of its last
   {window} children sets a record: a new best score, above the best before it by more than
   {tau_percent:g}% of that best score's size (and by more than {tau_floor:g}). A new best by
   less is not a record. It is replaced too when its code fails {max_strikes} times while it
-  runs.
+  runs.{starvation}
 - The solution LLM sees, in this order: {seen}
 - The change size is one of these texts, chosen by your code at each iteration:
 ## free
@@ -179,6 +179,8 @@ class RunSoFar:
     window: int
     # Each deployed strategy's number, by its id
     numbers: dict[str, int]
+    # The active strategies, each in its current state; shown when K > 1 (D19)
+    actives: tuple[StrategyRecord, ...] = ()
 
 
 def repair_message(error: str) -> str:
@@ -204,6 +206,7 @@ def build(
         run_section(run),
         statistics_section(run),
         best_solutions_section(run.store, problem.prompt.max_result_chars),
+        active_strategies_section(run, problem.strategies.active_strategies, evolved),
         revised_strategy_section(parent, run, problem.language, evolved),
         past_strategies_section(others, run, evolved),
         TASK if evolved else TASK_WITHOUT_DIRECTION,
@@ -219,6 +222,8 @@ def system_message(settings: StrategySettings, operator_texts: OperatorTexts) ->
     evolved = directions == EVOLVED
     what = WHAT_YOU_WRITE_WITH_DIRECTION if evolved else WHAT_YOU_WRITE_WITHOUT_DIRECTION
     return SYSTEM_MESSAGE.format(
+        portfolio=portfolio_rule(settings.active_strategies),
+        starvation=starvation_rule(settings),
         intro_direction=INTRO_DIRECTION[directions],
         seen=SEEN[directions],
         what_you_write=what.format(direction_cap=settings.direction_cap),
@@ -235,6 +240,28 @@ def system_message(settings: StrategySettings, operator_texts: OperatorTexts) ->
         free_text=operator_texts.text("free"),
         refine_text=operator_texts.refine.strip(),
         diverge_text=operator_texts.diverge.strip(),
+    )
+
+
+def portfolio_rule(active_strategies: int) -> str:
+    """Return the system message's rule on how many strategies are active at once (D19)."""
+    if active_strategies == 1:
+        return "One strategy is active at a time, and every solution of the run is in one pool."
+    return (
+        f"Up to {active_strategies} strategies are active at once and share one pool of\n"
+        "  solutions; each is judged and replaced on its own."
+    )
+
+
+def starvation_rule(settings: StrategySettings) -> str:
+    """Return the system message's starvation rule (D25), left out with one strategy active,
+    where stagnation always comes first."""
+    if settings.active_strategies == 1:
+        return ""
+    run_window = settings.active_strategies * (settings.window or 0)
+    return (
+        f" And it is replaced when it sets no record during the run's last {run_window}\n"
+        "  iterations, those of the other strategies included."
     )
 
 
@@ -282,6 +309,30 @@ def best_solutions_section(store: Store, max_result_chars: int) -> str:
         results = results_text(solution.result, max_result_chars)
         if results:
             lines.append(f"  Results: {results}")
+    return "\n".join(lines)
+
+
+def active_strategies_section(run: RunSoFar, active_strategies: int, evolved: bool) -> str:
+    """Return the section on the strategies active as the new one is written, with the
+    instruction to complement them (Appendix B): each one's direction (when strategies write
+    theirs, D4), score so far and share of the run's last K * W iterations. Left out when
+    K = 1, or no strategy is active."""
+    if active_strategies == 1 or not run.actives:
+        return ""
+    children = run.population.children_between(run.iteration - run.window + 1, run.iteration)
+    lines = ["# Active strategies"]
+    for active in run.actives:
+        chosen = sum(child.strategy_id == active.id for child in children)
+        share = 100 * chosen / len(children) if children else 0.0
+        lines.append(f"## Strategy {active.number}")
+        if evolved:
+            lines.append(f"Direction: {active.direction or 'none'}")
+        lines.append(
+            f"Score: {format_score(active.score)}; share of the run's last {run.window} "
+            f"iterations: {share:.0f}%"
+        )
+    what = "direction" if evolved else "strategy"
+    lines.append(f"Write a {what} that complements theirs instead of repeating them.")
     return "\n".join(lines)
 
 

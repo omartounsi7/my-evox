@@ -27,12 +27,21 @@ from typing import Any
 from my_evox.records import Solution
 from my_evox.view import StrategyFacts
 
+# A gain this small, relative to the best score (or 1 when that is smaller), is rounding noise
+ROUNDING_NOISE = 1e-9
+
 
 def gain_of(score: float | None, best_before: float) -> float:
-    """Return a child's gain over the best score of its moment: minus infinity if it failed."""
+    """Return a child's gain over the best score of its moment: minus infinity if it failed,
+    0 for a gain within rounding noise of 0."""
     if score is None:
         return -math.inf
-    return score - best_before
+    gain = score - best_before
+    # The same solution, its score summed in another order, differs by about 1e-15: Milestone 6
+    # showed such gains as strategy scores of "-0.000000".
+    if abs(gain) <= ROUNDING_NOISE * max(1.0, abs(best_before)):
+        return 0.0
+    return gain
 
 
 def weight(best_start: float) -> float:
@@ -166,6 +175,11 @@ class Judge:
                 break
             since_record += 1
         return max(self.window - since_record, self.window - self.children_in_trial, 0)
+
+    def last_record_iteration(self) -> int:
+        """Return the iteration of the strategy's last record; 0 before any."""
+        pairs = zip(self.children, self.set_records, strict=True)
+        return max((child.iteration for child, record in pairs if record), default=0)
 
     def stagnated(self) -> bool:
         """True when none of the strategy's last W children set a record.

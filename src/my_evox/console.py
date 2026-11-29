@@ -68,6 +68,14 @@ def stagnated_line(strategy_number: int, strategy_score: float | None, window: i
     )
 
 
+def starved_line(strategy_number: int, run_window: int) -> str:
+    """Return the line printed when an active strategy starves (D25)."""
+    return (
+        f"strategy {strategy_number} starved: no record of its own in the run's last "
+        f"{run_window} iterations; writing a new strategy"
+    )
+
+
 def deployed_line(strategy_number: int, direction: str | None) -> str:
     """Return the line printed when a new strategy is deployed, with its direction."""
     return f"strategy {strategy_number} deployed; its direction: {one_line(direction or 'none')}"
@@ -77,6 +85,28 @@ def rejected_line(strategy_number: int, error: str, consequence: str) -> str:
     """Return the line printed when a new strategy fails its checks, saying why and what
     comes next."""
     return f"strategy {strategy_number} rejected: {short_error(error)}; {consequence}"
+
+
+def vacated_line(strategy_number: int) -> str:
+    """Return the line printed when an active strategy is retired while others run (D22)."""
+    return (
+        f"strategy {strategy_number} is retired; its replacement is written while the other "
+        "strategies run"
+    )
+
+
+def filling_line(slot: int) -> str:
+    """Return the line printed when an empty slot is filled with a new strategy (D21)."""
+    return f"slot {slot} is empty: writing a new strategy"
+
+
+def empty_slot_line(strategy_number: int, window: int) -> str:
+    """Return the line printed when no strategy could replace a retired one, with several
+    active: its slot stays empty until the next attempt (D34)."""
+    return (
+        f"strategy {strategy_number} is retired; its slot stays empty for {window} iterations "
+        "before a new strategy is written"
+    )
 
 
 def another_trial_line(strategy_number: int) -> str:
