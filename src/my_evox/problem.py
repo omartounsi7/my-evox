@@ -10,6 +10,10 @@ in YAML, holds the rest. For now it holds:
                                              #   top level (D33)
     attempts_per_selection: 3                # optional: the most attempts at one selection,
                                              #   each an iteration (D35); 3 if absent
+    snapshot_every: 10                       # optional: the completed iterations between two
+                                             #   snapshots of the best solution, in best/ (10)
+    max_errors_in_a_row: 3                   # optional: iterations in a row ending in an error
+                                             #   not the program's fault that stop the run (3)
     packages: [numpy, scipy]                 # optional: the packages programs may import, as
                                              #   the benchmark's requirements.txt lists them
     llm:                                     # the models of both roles (D5); the keys up to
@@ -53,6 +57,9 @@ in YAML, holds the rest. For now it holds:
                                              #   to 0, as skydiscover's is (D24; false)
       initial_strategy: random               # optional: the built-in that starts the run,
                                              #   random (the paper's) or weighted (D17)
+      directions: evolved                    # optional: evolved, each strategy writes its own
+                                             #   (the default); static, one written at the
+                                             #   start from the problem alone; none (D4)
       direction_cap: 1500                    # optional: the longest direction, in characters
                                              #   (D13); a longer one fails its checks (1500)
       strategy_max_chars: 20000              # optional: the longest strategy code, in
@@ -89,6 +96,11 @@ from my_evox.operators import GENERATED, OPERATOR_TEXT_KINDS
 EVALUATOR_SCRIPT = "evaluator.py"
 # The most attempts at one selection when the problem file does not say (D35): skydiscover's
 DEFAULT_ATTEMPTS = 3
+# The completed iterations between two snapshots of the best solution when the problem file
+# does not say: my-evolve's
+DEFAULT_SNAPSHOT_EVERY = 10
+# The errors in a row that stop a run when the problem file does not say: my-evolve's (ME-D38)
+DEFAULT_MAX_ERRORS = 3
 # An API key written as the environment variable holding it, such as ${ANTHROPIC_API_KEY}
 KEY_VARIABLE_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 # The keys of the llm section that apply to every model of both roles, unless a model sets its
@@ -111,6 +123,12 @@ REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gpt-oss")
 TIMEOUT_KEYS = ("select_timeout", "observe_timeout", "replay_timeout")
 # The built-in strategies a run can start with (D17)
 INITIAL_STRATEGIES = ("random", "weighted")
+# Where the solution model's direction comes from (D4's ablations): each strategy writes its
+# own; one is written at the start of the run, from the problem alone; or there is none
+EVOLVED = "evolved"
+STATIC = "static"
+NO_DIRECTION = "none"
+DIRECTION_SETTINGS = (EVOLVED, STATIC, NO_DIRECTION)
 # The strategies section's keys holding whole numbers of at least 1, and its tau keys
 COUNT_KEYS = ("window", "warm_up", "direction_cap", "strategy_max_chars")
 TAU_KEYS = ("tau_relative", "tau_floor")
@@ -206,6 +224,10 @@ class StrategySettings:
     replay_timeout: float = 60.0
     # The built-in strategy that starts the run: "random", the paper's, or "weighted" (D17)
     initial_strategy: str = "random"
+    # Where the solution model's direction comes from: "evolved", each strategy writes its
+    # own; "static", one written at the start from the problem alone, strategies writing none;
+    # "none", no direction at all (D4's ablations)
+    directions: str = EVOLVED
     # True to clip the score of a strategy without records to 0, giving skydiscover's score (D24,
     # D4's ablation); false to keep its closest approach, negative
     score_clipping: bool = False
@@ -242,6 +264,11 @@ class Problem:
     prompt: PromptSettings
     # The most attempts the solution model gets at one selection, each an iteration (D35)
     attempts_per_selection: int = DEFAULT_ATTEMPTS
+    # The completed iterations between two snapshots of the best solution, in best/ (D41)
+    snapshot_every: int = DEFAULT_SNAPSHOT_EVERY
+    # The iterations in a row ending in an error that is not the program's fault (in the
+    # evaluator's container, the checks, or a call) that stop the run (ME-D38)
+    max_errors_in_a_row: int = DEFAULT_MAX_ERRORS
     # The packages programs may import, as the benchmark's requirements.txt lists them; the
     # prompts name them (D14)
     packages: tuple[str, ...] = ()
@@ -276,11 +303,24 @@ class Problem:
             data,
             "the problem file",
             required={"name", "description", "entry_functions", "llm", "evaluation"},
-            optional={"prompt", "attempts_per_selection", "packages", "strategies"},
+            optional={
+                "prompt",
+                "attempts_per_selection",
+                "snapshot_every",
+                "max_errors_in_a_row",
+                "packages",
+                "strategies",
+            },
         )
         attempts = DEFAULT_ATTEMPTS
         if "attempts_per_selection" in top:
             attempts = checked_positive_integer(top, "attempts_per_selection", "the problem file")
+        snapshot_every = DEFAULT_SNAPSHOT_EVERY
+        if "snapshot_every" in top:
+            snapshot_every = checked_positive_integer(top, "snapshot_every", "the problem file")
+        max_errors = DEFAULT_MAX_ERRORS
+        if "max_errors_in_a_row" in top:
+            max_errors = checked_positive_integer(top, "max_errors_in_a_row", "the problem file")
         packages = (
             checked_packages(top, "packages", "the problem file") if "packages" in top else ()
         )
@@ -295,6 +335,8 @@ class Problem:
             strategies=build_strategies(top.get("strategies", {})),
             prompt=build_prompt(top.get("prompt", {})),
             attempts_per_selection=attempts,
+            snapshot_every=snapshot_every,
+            max_errors_in_a_row=max_errors,
             packages=packages,
         )
 
@@ -415,7 +457,7 @@ def build_strategies(section: Any) -> StrategySettings:
     out."""
     where = "the strategies section"
     keys = {*COUNT_KEYS, *TAU_KEYS, *TIMEOUT_KEYS, "initial_strategy", "score_clipping"}
-    keys.add("rank_temperature")
+    keys.update({"rank_temperature", "directions"})
     strategies = checked_section(section, where, required=set(), optional=keys)
     given = {key: checked_strategy_value(strategies, key, where) for key in strategies}
     return StrategySettings(**given)
@@ -431,6 +473,8 @@ def checked_strategy_value(strategies: dict[str, Any], key: str, where: str) -> 
         return checked_number_at_least_zero(strategies, key, where)
     if key == "score_clipping":
         return checked_flag(strategies, key, where)
+    if key == "directions":
+        return checked_choice(strategies, key, DIRECTION_SETTINGS, where)
     return checked_choice(strategies, key, INITIAL_STRATEGIES, where)
 
 

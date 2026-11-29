@@ -765,6 +765,18 @@ target score or when they stall, leave a report, and offer the ablations as sett
 Runs of both math problems with several workers, one interrupted and continued, with their reports; one
 short run of each ablation.
 
+**What it showed, so far.** Circle packing, 50 iterations on 3 workers with `claude-haiku-5-5`: 12
+minutes, $0.21 ($0.01 of it for the strategies); 44 children `ok`, 6 `rejected` (5 diffs that did not
+apply, a reply without changes), 1 `invalid` (a call to an undefined function); best 0.998517, a sum of
+2.6311, at iteration 32. Children finished out of order, and one program's evaluation of 298 s held no
+other iteration back. With $\tau$ at 0.01% the records went on (strategy 1 set one of +0.00025), and all
+4 strategies passed their checks at their first attempt. Strategy 2 explored another basin, and its 7
+children scored 0.985 to 0.993; strategy 3, revising it, quoted those numbers and went back to the best
+layout's basin (0.9983 to 0.9985). The Ctrl+C came before the first iteration, so the run started afresh
+rather than continuing: continuing is still to be tried on a real run, as are MinMaxMinDist and the
+ablations. Fix: an active strategy's last iteration was that of its last child to finish, not its highest
+(strategy 3's deployment read "41 to 41" for iterations 41 to 50).
+
 ---
 
 ## Phase 6: several active strategies

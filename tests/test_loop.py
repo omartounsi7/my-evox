@@ -207,7 +207,9 @@ class LoopTest(ToyRunTest):
         saved = [Solution.from_dict(json.loads(line)) for line in lines]
         self.assertEqual(saved, store.all())
         best_program = (self.output / "best_program.py").read_text(encoding="utf-8")
-        self.assertEqual(best_program, store.all()[1].code)
+        # Under its header (D41)
+        self.assertTrue(best_program.endswith("\n\n" + store.all()[1].code))
+        self.assertIn(f"# Id: {store.all()[1].id}\n", best_program)
 
     def test_the_status_is_saved_and_shown(self) -> None:
         self.run_toy(FakeLLM([BETTER, RAISES]), iterations=2)
@@ -370,9 +372,11 @@ class LoopTest(ToyRunTest):
         self.run_toy(FakeLLM([BETTER]), iterations=1)
         info = json.loads((self.output / "run.json").read_text(encoding="utf-8"))
         self.assertEqual((info["run_id"], info["seed"], info["problem"]), ("test-run", 1, "toy"))
-        self.assertEqual(info["models"], {"solution": ["fake-model"], "strategy": ["fake-model"]})
-        self.assertIn("# Problem", info["system_messages"]["solution"])
-        self.assertIn("EvolvedSearchStrategy", info["system_messages"]["strategy"])
+        session = info["sessions"][0]
+        models = session["models"]
+        self.assertEqual(models, {"solution": ["fake-model"], "strategy": ["fake-model"]})
+        self.assertIn("# Problem", session["system_messages"]["solution"])
+        self.assertIn("EvolvedSearchStrategy", session["system_messages"]["strategy"])
 
     def test_generated_operator_texts_reach_both_prompts_and_the_run_folder(self) -> None:
         """The strategy model writes the examples before the first iteration; the greedy
@@ -475,11 +479,6 @@ class LoopTest(ToyRunTest):
         """Stagnation at the last iteration asks nothing of the strategy model."""
         self.run_toy(FakeLLM([BETTER, RAISES, RAISES]), iterations=3)
         self.assertNotIn("stagnated", self.console.getvalue())
-
-    def test_a_folder_holding_a_run_is_refused(self) -> None:
-        self.run_toy(FakeLLM([BETTER]), iterations=1)
-        with self.assertRaises(FileExistsError):
-            self.run_toy(FakeLLM([BETTER]), iterations=1)
 
     def test_an_initial_program_without_a_score_stops_the_run(self) -> None:
         broken = self.output.parent / "broken.py"

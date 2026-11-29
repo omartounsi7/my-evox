@@ -243,6 +243,11 @@ class StrategyRecord:
     # D30's vector of statistics when it was deployed, and now; None until deployed
     start_state: dict[str, float] | None = None
     end_state: dict[str, float] | None = None
+    # The run's best score when it was deployed, which weighs its score (D24); None until then
+    best_start: float | None = None
+    # How many of its children came before its current trial, given after a failed
+    # replacement (D34): what a continued run needs to judge it as it was (D42)
+    trial_start: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Return the record as plain JSON values: one line of strategies.jsonl."""
@@ -263,6 +268,8 @@ class StrategyRecord:
             "champion": self.champion,
             "start_state": self.start_state,
             "end_state": self.end_state,
+            "best_start": self.best_start,
+            "trial_start": self.trial_start,
             "score_history": [list(point) for point in self.score_history],
             "children": list(self.children),
             "direction": self.direction,
@@ -305,6 +312,8 @@ PLAIN_STRATEGY_KEYS = (
     "champion",
     "start_state",
     "end_state",
+    "best_start",
+    "trial_start",
 )
 
 

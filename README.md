@@ -88,22 +88,45 @@ Each problem's README says where its files come from and how its score compares 
 |---|---|---|
 | `--config` | The problem file: the problem's description and its model | required |
 | `--iterations` | How many iterations in all | required |
-| `--output` | The run folder; it must not already hold a run | `runs/<problem>_<date>_<time>` |
-| `--seed` | The seed of the run's random draws | drawn, and printed |
+| `--output` | The run folder; one that holds a run is continued: the same command finishes it, a larger `--iterations` extends it | `runs/<problem>_<date>_<time>` |
+| `--seed` | The seed of the run's random draws; a continued run keeps its own | drawn, and printed |
+| `--target-score` | Stop once the best score reaches it | none |
+| `--patience` | Stop after this many iterations without a better best score | none |
+| `--workers` | The most iterations at once, each on a thread of its own | 1 |
+| `--verbose` | Show every detail on the console, as `log.txt` does | off |
 | `--unsafe-local-evaluation` | Evaluate on this machine, without Docker or any isolation: tests only | off |
+| `--unsafe-local-strategies` | Run the strategies on this machine, without Docker or any isolation: tests only | off |
 
-The console shows one line per iteration, and each change of strategy. The run folder holds:
+The console shows one line per iteration, and each change of strategy; `log.txt` gets every
+detail too. The run folder holds:
 
 | File | Contents |
 |---|---|
 | `programs.jsonl` | Every solution, one line of JSON each, written as it is stored |
 | `strategies.jsonl` | Every strategy, rejected ones included, with its direction, analysis, code, status and score; written again when its status or score changes, so that its last line is its current state |
 | `llm_calls.jsonl` | Every call to a model, failed ones included: its role (solution or strategy), the user message, the reply, the tokens, the time and the cost |
-| `run.json` | The run's id, its seed, its models, and the system messages of both prompts |
-| `best_program.py` | The best solution so far |
+| `strategies/` | A readable copy of each strategy's code |
+| `history.csv` | One row per completed iteration: its child, the best score, the model, the strategy and the change size |
+| `run.json` | The run's id and seed, and one record per session: when it ran, its command, models and system messages, how it ended |
+| `problem.yaml` | A copy of the problem file |
+| `operator_texts.json` | The texts of the refine and diverge change sizes |
+| `best_program.py` | The best solution so far, under a comment header |
+| `best/iteration_NNNN.py` | The best solution every `snapshot_every` iterations (10 by default) |
+| `log.txt` | Everything logged, details included |
 
-The console's last lines give each role's calls, tokens and cost; the cost needs the problem file's
-`price_input` and `price_output`, in dollars per million tokens.
+The run ends with a summary: the iterations done and why the run stopped, the best score, the
+solutions by status, the strategies and how they ended, and each role's and each model's calls,
+tokens and cost; the cost needs the problem file's `price_input` and `price_output`, in dollars per
+million tokens.
+
+After a run, or during one, `scripts/report.py RUN_FOLDER` writes its report into
+`RUN_FOLDER/report/`: `progress.svg`, the best score against completed iterations with each
+strategy's deployment marked, labelled with its gain and score; and `strategies.md`, a table of the
+strategies (iterations, how each ended, records, children per change size, score, direction).
+
+```bash
+.venv/bin/python scripts/report.py runs/circle_packing_1
+```
 
 ## Everyday commands
 

@@ -5,7 +5,8 @@ works: the replacement rules, what the solution LLM sees, and the run's texts of
 change sizes (D13: the direction never says how far to move); how strategies are scored (J,
 D24, in words); what to write, with the interface of the class EvolvedSearchStrategy; the
 constraints; and the reply format. With K = 1, it leaves out the starvation rule, which never
-fires before stagnation (D25).
+fires before stagnation (D25). In D4's ablations, where strategies write no direction, it asks
+for none: the passages on directions are those of the setting.
 
 The user message, new for each strategy, gives in this order: the problem's description; the
 run so far (its records, and its solutions by status); the population statistics (D30); the 5
@@ -19,7 +20,7 @@ active strategies.
 from dataclasses import dataclass
 
 from my_evox.operators import OperatorTexts
-from my_evox.problem import Problem, StrategySettings
+from my_evox.problem import EVOLVED, NO_DIRECTION, STATIC, Problem, StrategySettings
 from my_evox.prompt import Prompt
 from my_evox.records import StrategyRecord, format_score
 from my_evox.solution_prompt import code_block, results_text
@@ -34,8 +35,7 @@ SYSTEM_MESSAGE = """\
 You design search strategies for an evolutionary system that improves solutions to a problem.
 A strategy decides, at each iteration of the search, which solution the solution LLM improves
 (the parent), which other solutions it sees (the inspirations), and how big a change it asks
-for. It also gives the solution LLM one direction: what the search should pursue while the
-strategy is active.
+for.{intro_direction}
 
 # How the search works
 - Each iteration, the active strategy picks a parent, inspirations and a change size; the
@@ -46,8 +46,7 @@ strategy is active.
   {tau_percent:g}% of that best score's size (and by more than {tau_floor:g}). A new best by
   less is not a record. It is replaced too when its code fails {max_strikes} times while it
   runs.
-- The solution LLM sees, in this order: your direction, the inspirations with their scores,
-  results and code, the parent, and the change size. It never sees your code.
+- The solution LLM sees, in this order: {seen}
 - The change size is one of these texts, chosen by your code at each iteration:
 ## free
 {free_text}
@@ -64,14 +63,7 @@ by the best score b when you started, by 1 + ln(1 + max(0, b)), and divided by t
 of your number of iterations.
 
 # What you write
-1. A short analysis of the run: what has worked, what has not, what could work. Claim only
-   what the numbers shown support. End it with how your direction differs from the direction
-   of the strategy you revise, and why.
-2. One direction for the solution LLM: what to pursue, in at most {direction_cap} characters.
-   General enough that children made from different parents still differ; concrete enough to
-   act on. It must not contradict the problem's rules. It never says how far to move from the
-   parent (keep the structure, rewrite it): the change size says that.
-3. The class EvolvedSearchStrategy, which serves your direction, with three methods:
+{what_you_write}
    - __init__(self, rng): rng is a random.Random of your own; make every random draw with it.
    - observe(self, child): called after every child is stored, in order; update your own
      state here. child is a solution, as in the view below.
@@ -106,12 +98,64 @@ of your number of iterations.
 <ANALYSIS>
 ...
 </ANALYSIS>
-<DIRECTION>
-...
-</DIRECTION>
-```python
+{reply_direction}```python
 the complete class
 ```"""
+
+# The passages of the system message that depend on where directions come from (D4): the
+# opening's last sentence, what the solution LLM sees, what to write, and the reply's parts
+INTRO_DIRECTION = {
+    EVOLVED: (
+        " It also gives the solution LLM one direction: what the search should pursue while"
+        " the\nstrategy is active."
+    ),
+    STATIC: """ The solution LLM also gets one direction for the whole run, written at its start:
+strategies write none.""",
+    NO_DIRECTION: "",
+}
+SEEN = {
+    EVOLVED: """your direction, the inspirations with their scores,
+  results and code, the parent, and the change size. It never sees your code.""",
+    STATIC: """the run's direction, the inspirations with their
+  scores, results and code, the parent, and the change size. It never sees your code.""",
+    NO_DIRECTION: """the inspirations with their scores, results and
+  code, the parent, and the change size. It never sees your code.""",
+}
+WHAT_YOU_WRITE_WITH_DIRECTION = """\
+1. A short analysis of the run: what has worked, what has not, what could work. Claim only
+   what the numbers shown support. End it with how your direction differs from the direction
+   of the strategy you revise, and why.
+2. One direction for the solution LLM: what to pursue, in at most {direction_cap} characters.
+   General enough that children made from different parents still differ; concrete enough to
+   act on. It must not contradict the problem's rules. It never says how far to move from the
+   parent (keep the structure, rewrite it): the change size says that.
+3. The class EvolvedSearchStrategy, which serves your direction, with three methods:"""
+WHAT_YOU_WRITE_WITHOUT_DIRECTION = """\
+1. A short analysis of the run: what has worked, what has not, what could work. Claim only
+   what the numbers shown support. End it with how your strategy differs from the strategy
+   you revise, and why.
+2. The class EvolvedSearchStrategy, with three methods:"""
+REPLY_DIRECTION = "<DIRECTION>\n...\n</DIRECTION>\n"
+
+# The user message's last section, when strategies write no direction (D4)
+TASK_WITHOUT_DIRECTION = "# Task\nAnalyse the run, then write a new strategy class."
+
+# The prompt asking for the static direction of D4's ablation, written at the start of the
+# run from the problem alone
+STATIC_DIRECTION_SYSTEM = """\
+You guide an evolutionary search that improves programs solving a problem. A solution LLM
+writes each new program from a parent program, some other solutions, and the size of the
+change to make. You write one direction for the whole search: what it should pursue. It is
+shown in every request to the solution LLM, and never changes.
+- Write it in at most {direction_cap} characters.
+- General enough that programs made from different parents still differ; concrete enough to
+  act on. It must not contradict the problem's rules. It never says how far to move from the
+  parent (keep the structure, rewrite it): the change size says that.
+
+# Reply format
+<DIRECTION>
+...
+</DIRECTION>"""
 
 # The user message's last section
 TASK = "# Task\nAnalyse the run, then write a new direction and the class that serves it."
@@ -154,22 +198,31 @@ def build(
 
     system is the run's system message (system_message).
     """
+    evolved = problem.strategies.directions == EVOLVED
     sections = [
         f"# Problem\n{problem.description.strip()}\nHigher scores are better.",
         run_section(run),
         statistics_section(run),
         best_solutions_section(run.store, problem.prompt.max_result_chars),
-        revised_strategy_section(parent, run, problem.language),
-        past_strategies_section(others, run),
-        TASK,
+        revised_strategy_section(parent, run, problem.language, evolved),
+        past_strategies_section(others, run, evolved),
+        TASK if evolved else TASK_WITHOUT_DIRECTION,
     ]
     return Prompt(system=system, user="\n\n".join(section for section in sections if section))
 
 
 def system_message(settings: StrategySettings, operator_texts: OperatorTexts) -> str:
     """Return the system message, the same for every strategy of a run: it shows the run's
-    replacement rules, its texts of the three change sizes, and the strategies' limits."""
+    replacement rules, its texts of the three change sizes, and the strategies' limits; and
+    asks for a direction only when strategies write theirs (D4)."""
+    directions = settings.directions
+    evolved = directions == EVOLVED
+    what = WHAT_YOU_WRITE_WITH_DIRECTION if evolved else WHAT_YOU_WRITE_WITHOUT_DIRECTION
     return SYSTEM_MESSAGE.format(
+        intro_direction=INTRO_DIRECTION[directions],
+        seen=SEEN[directions],
+        what_you_write=what.format(direction_cap=settings.direction_cap),
+        reply_direction=REPLY_DIRECTION if evolved else "",
         window=settings.window,
         tau_percent=100 * settings.tau_relative,
         tau_floor=settings.tau_floor,
@@ -232,35 +285,40 @@ def best_solutions_section(store: Store, max_result_chars: int) -> str:
     return "\n".join(lines)
 
 
-def revised_strategy_section(parent: StrategyRecord, run: RunSoFar, language: str) -> str:
+def revised_strategy_section(
+    parent: StrategyRecord, run: RunSoFar, language: str, evolved: bool = True
+) -> str:
     """Return the section on the strategy to revise: what any past strategy shows, with its
     champion's code before its own, so that the model sees what its direction produced."""
-    lines = ["# Strategy to revise", *strategy_lines(parent, run)]
+    lines = ["# Strategy to revise", *strategy_lines(parent, run, evolved)]
     if parent.champion is not None:
         lines.append(code_block(run.store.get(parent.champion["id"]).code, language))
     lines.append(code_block(parent.code or "", "python"))
     return "\n".join(lines)
 
 
-def past_strategies_section(others: list[StrategyRecord], run: RunSoFar) -> str:
+def past_strategies_section(
+    others: list[StrategyRecord], run: RunSoFar, evolved: bool = True
+) -> str:
     """Return the section on the other past strategies; empty when there are none."""
     if not others:
         return ""
     parts = ["# Other past strategies"]
     for other in others:
-        lines = [f"## Strategy {other.number}", *strategy_lines(other, run)]
+        lines = [f"## Strategy {other.number}", *strategy_lines(other, run, evolved)]
         parts.append("\n".join([*lines, code_block(other.code or "", "python")]))
     return "\n\n".join(parts)
 
 
-def strategy_lines(strategy: StrategyRecord, run: RunSoFar) -> list[str]:
-    """Return what the prompt says of a past strategy, from its own children: its direction,
-    score, iterations and how it ended, records and near misses, outcomes per change size,
-    champion and deployment."""
+def strategy_lines(strategy: StrategyRecord, run: RunSoFar, evolved: bool = True) -> list[str]:
+    """Return what the prompt says of a past strategy, from its own children: its direction
+    (when strategies write theirs, D4), score, iterations and how it ended, records and near
+    misses, outcomes per change size, champion and deployment."""
     population = run.population
     children = population.strategy_children(strategy.id)
+    direction = [f"Direction: {strategy.direction or 'none'}"] if evolved else []
     return [
-        f"Direction: {strategy.direction or 'none'}",
+        *direction,
         f"Score: {format_score(strategy.score)}; iterations: {len(children)}; "
         f"ended: {strategy.reason or 'still active'}",
         population.records_text(children),
@@ -268,6 +326,16 @@ def strategy_lines(strategy: StrategyRecord, run: RunSoFar) -> list[str]:
         f"Champion: {champion_text(strategy, run.store)}",
         f"Deployment: {population.deployment_text(strategy.id)}",
     ]
+
+
+def static_direction_prompt(problem_description: str, direction_cap: int) -> Prompt:
+    """Return the prompt asking for the static direction of D4's ablation, from the problem
+    alone."""
+    return Prompt(
+        system=STATIC_DIRECTION_SYSTEM.format(direction_cap=direction_cap),
+        user=f"# Problem\n{problem_description.strip()}\nHigher scores are better.\n\n"
+        "# Task\nWrite the direction.",
+    )
 
 
 def champion_text(strategy: StrategyRecord, store: Store) -> str:

@@ -2,13 +2,17 @@
 
 Usage:
     python scripts/run.py INITIAL_PROGRAM EVALUATION_FOLDER --config PROBLEM_FILE
-        --iterations N [--output FOLDER] [--seed S] [--unsafe-local-evaluation]
-        [--unsafe-local-strategies]
+        --iterations N [--output FOLDER] [--seed S] [--workers W] [--target-score T]
+        [--patience P] [--verbose]
+        [--unsafe-local-evaluation] [--unsafe-local-strategies]
 
 The evaluation folder holds the problem's evaluator, in skydiscover's container protocol (a
 Dockerfile and an evaluate.sh). Every child is evaluated in a container built from it, and every
 strategy runs in a container of its own (D10), so Docker must be installed and running. The run
-folder defaults to runs/<problem name>_<date>_<time>; it must not already hold a run.
+folder defaults to runs/<problem name>_<date>_<time>; one that holds a run is continued, the
+same command finishing it, a larger --iterations extending it (D42). The run is
+logged to the console and to log.txt in the run folder, which gets every detail; --verbose
+shows the details on the console too.
 
 Example, from the repository root:
     python scripts/run.py problems/circle_packing/initial_program.py
@@ -18,18 +22,22 @@ Example, from the repository root:
 
 import argparse
 import io
-import random
+import math
 import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
 
-from my_evox.containers import ContainerError, ContainerRunner, DockerWorkers
+from my_evox.containers import (
+    ContainerError,
+    ContainerRunner,
+    DockerWorkers,
+    remove_run_containers,
+)
 from my_evox.evaluator import Evaluator, LocalRunner, Runner
 from my_evox.llm import Ensemble, MissingKeyError
-from my_evox.loop import RunError, run
+from my_evox.loop import RunError, RunOptions, StopNow, run, stop_on_sigterm
 from my_evox.problem import Problem, ProblemError
-from my_evox.records import format_score
 from my_evox.store import Store
 from my_evox.strategy_handle import LocalWorkers, WorkerLauncher
 
@@ -52,6 +60,17 @@ def positive_integer(text: str) -> int:
     return value
 
 
+def finite_number(text: str) -> float:
+    """Read a finite number, for argparse: a target of nan or inf could never be reached."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"must be a finite number, got {text}")
+    return value
+
+
 def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     """Read the command line; a wrong value stops the script with a usage message."""
     parser = argparse.ArgumentParser(description="Evolve a program, and its search strategy.")
@@ -62,9 +81,32 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
         "--iterations", type=positive_integer, required=True, help="how many iterations in all"
     )
     parser.add_argument(
-        "--output", type=Path, help="the run folder (default: runs/<problem>_<date>_<time>)"
+        "--output",
+        type=Path,
+        help="the run folder, continued if it holds a run (default: runs/<problem>_<date>_<time>)",
     )
-    parser.add_argument("--seed", type=int, help="fixes the random draws (default: drawn)")
+    parser.add_argument(
+        "--seed", type=int, help="fixes the random draws (default: drawn; a continued run's own)"
+    )
+    parser.add_argument(
+        "--target-score",
+        type=finite_number,
+        help="stop once the best score reaches it (default: none)",
+    )
+    parser.add_argument(
+        "--patience",
+        type=positive_integer,
+        help="stop after this many iterations without a better best score (default: none)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=positive_integer,
+        default=1,
+        help="the most iterations at once, each on a thread of its own (default: 1)",
+    )
+    parser.add_argument(
+        "--verbose", action="store_true", help="show every detail on the console, as log.txt does"
+    )
     parser.add_argument(
         "--unsafe-local-evaluation",
         action="store_true",
@@ -81,11 +123,6 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
 def default_output(problem_name: str) -> Path:
     """Return the default run folder: runs/, the problem's name, the date and the time."""
     return Path("runs") / f"{problem_name}_{datetime.now():%Y-%m-%d_%H-%M-%S}"
-
-
-def draw_seed() -> int:
-    """Return a seed drawn from the system's randomness, for a run given none (D44)."""
-    return random.SystemRandom().randrange(2**32)
 
 
 def make_runner(problem: Problem, unsafe_local: bool, run_id: str) -> Runner:
@@ -107,23 +144,33 @@ def make_workers(unsafe_local: bool, run_id: str) -> WorkerLauncher:
     return DockerWorkers.start(run_id)
 
 
-def run_problem(problem: Problem, parsed: argparse.Namespace, output: Path, seed: int) -> Store:
-    """Run the problem with its runner and its strategies' workers, whose containers are
-    removed however the run ends."""
+def run_problem(
+    problem: Problem, parsed: argparse.Namespace, options: RunOptions, run_id: str
+) -> Store:
+    """Run the problem with its runner and its strategies' workers, labelled with run_id,
+    whose containers are removed however the run ends, a second Ctrl+C or SIGTERM included."""
+    try:
+        return run_with_containers(problem, parsed, options, run_id)
+    finally:
+        # Whatever happened, no container of the run outlives it (ME-D54).
+        if not (parsed.unsafe_local_evaluation and parsed.unsafe_local_strategies):
+            remove_run_containers(run_id)
+
+
+def run_with_containers(
+    problem: Problem, parsed: argparse.Namespace, options: RunOptions, run_id: str
+) -> Store:
+    """Run the problem with its runner and its strategies' workers, labelled with run_id."""
     # The models of the two roles (D5), each an ensemble of one model or more
     llm = problem.llm
     solution_models = Ensemble.from_settings(llm.solution, llm.max_failures_in_a_row)
     strategy_models = Ensemble.from_settings(llm.strategy, llm.max_failures_in_a_row)
-    # Identifies the run, and labels its containers
-    run_id = uuid.uuid4().hex
     with make_runner(problem, parsed.unsafe_local_evaluation, run_id) as runner:
         evaluator = Evaluator(runner)
         models = (solution_models, strategy_models)
         workers = make_workers(parsed.unsafe_local_strategies, run_id)
         try:
-            return run(
-                problem, *models, evaluator, parsed.iterations, output, seed, run_id, workers
-            )
+            return run(problem, *models, evaluator, workers, options)
         finally:
             workers.close()
 
@@ -135,19 +182,40 @@ def main(arguments: list[str]) -> int:
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(encoding="utf-8")
     parsed = parse_arguments(arguments)
+    stop_on_sigterm()
+    output = parsed.output
     try:
         problem = Problem.load(parsed.config, parsed.initial_program, parsed.evaluation_folder)
         output = parsed.output or default_output(problem.name)
-        seed = parsed.seed if parsed.seed is not None else draw_seed()
-        print(f"Run folder: {output}\nSeed: {seed}")
-        store = run_problem(problem, parsed, output, seed)
+        # Labels the containers of this session
+        run_id = uuid.uuid4().hex
+        options = RunOptions(
+            iterations=parsed.iterations,
+            output=output,
+            seed=parsed.seed,
+            run_id=run_id,
+            verbose=parsed.verbose,
+            workers=parsed.workers,
+            target_score=parsed.target_score,
+            patience=parsed.patience,
+            command=("scripts/run.py", *arguments),
+            problem_file=parsed.config,
+        )
+        run_problem(problem, parsed, options, run_id)
     except (ProblemError, RunError, MissingKeyError, ContainerError, OSError) as error:
         # A mistake in the user's files, a missing API key, Docker failing, or a run folder that
         # cannot be written: one clear message, no traceback.
         print(f"Error: {error}", file=sys.stderr)
         return 1
-    best = store.best()
-    print(f"Done. Best score: {format_score(best.score if best else None)}. Folder: {output}")
+    except StopNow as stop:
+        # Everything finished is already saved; the containers are removed.
+        print(f"\nStopped at once ({stop}). Everything finished is in {output}")
+        print(f"To continue the run, run the same command with --output {output}")
+        return 130
+    except KeyboardInterrupt:
+        # Ctrl+C before the iterations started
+        print("\nStopped by Ctrl+C before the run started.")
+        return 130
     return 0
 
 

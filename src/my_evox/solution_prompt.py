@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 
 from my_evox.diffs import DIFF
 from my_evox.languages import language_rule
-from my_evox.problem import Problem
+from my_evox.problem import NO_DIRECTION, Problem
 from my_evox.prompt import Prompt
 from my_evox.records import Result, Solution, format_score
 
@@ -39,6 +39,18 @@ You are an expert software engineer improving a program that solves the problem 
 Each request shows you the program to improve (the parent), some other solutions with
 their results, and guidance from the search: a direction and the size of the change to
 make. Write a new version of the parent that scores higher."""
+
+# The opening without a direction, in the ablation that has none (D4)
+ROLE_WITHOUT_DIRECTION = """\
+You are an expert software engineer improving a program that solves the problem below.
+Each request shows you the program to improve (the parent), some other solutions with
+their results, and guidance from the search: the size of the change to make. Write a new
+version of the parent that scores higher."""
+
+# How to use the guidance without a direction (D4)
+GUIDANCE_WITHOUT_DIRECTION = """\
+- The change size says how far to move from the parent: a free change, a small
+  refinement of the same approach, or a different approach."""
 
 # How to use the guidance: the problem and the rules first, the direction second, the change
 # size third (D13)
@@ -115,10 +127,12 @@ def system_message(problem: Problem) -> str:
     else:
         reply_format = REWRITE_FORMAT.format(language=problem.language)
     rules = RULES.format(language_rule=language_rule(problem.language, problem.packages))
+    # In the ablation without directions, no mention of one (Appendix A)
+    directed = problem.strategies.directions != NO_DIRECTION
     sections = [
-        ROLE,
+        ROLE if directed else ROLE_WITHOUT_DIRECTION,
         f"# Problem\n{problem.description.strip()}",
-        f"# How to use the guidance\n{GUIDANCE}",
+        f"# How to use the guidance\n{GUIDANCE if directed else GUIDANCE_WITHOUT_DIRECTION}",
         f"# Rules\n{rules}",
         f"# Reply format\n{reply_format}",
     ]

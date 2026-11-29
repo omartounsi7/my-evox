@@ -26,7 +26,7 @@ from test_loop import BETTER, EVEN_BETTER, RAISES
 
 from my_evox.containers import DockerWorkers, run_containers
 from my_evox.llm import Ensemble
-from my_evox.loop import run
+from my_evox.loop import RunOptions, run
 from my_evox.store import Store
 from my_evox.strategy_handle import StrategyHandle, StrategyLimits
 from my_evox.strategy_loader import StrategyError
@@ -111,17 +111,9 @@ class RunInDockerTest(unittest.TestCase):
         solution_model = Ensemble([FakeLLM([BETTER, RAISES, RAISES, EVEN_BETTER])])
         strategy_model = Ensemble([FakeLLM([strategy_reply(GREEDY_STRATEGY)])])
         with contextlib.redirect_stdout(io.StringIO()) as console:
-            store = run(
-                problem,
-                solution_model,
-                strategy_model,
-                toy_evaluator(problem),
-                4,
-                Path(folder.name) / "run",
-                seed=1,
-                run_id=run_id,
-                workers=workers,
-            )
+            options = RunOptions(4, Path(folder.name) / "run", 1, run_id)
+            evaluator = toy_evaluator(problem)
+            store = run(problem, solution_model, strategy_model, evaluator, workers, options)
         better, last = store.all()[1], store.all()[4]
         self.assertEqual((last.parent_id, last.change), (better.id, "refine"))
         self.assertIn("strategy 1 deployed", console.getvalue())

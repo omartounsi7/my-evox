@@ -9,10 +9,11 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from fakes import FakeLLM, toy_evaluator, toy_problem
+from fakes import TOY, FakeLLM, toy_evaluator, toy_problem
 
+from my_evox.evaluator import Evaluator
 from my_evox.llm import Ensemble
-from my_evox.loop import run
+from my_evox.loop import RunOptions, run
 from my_evox.problem import Problem
 from my_evox.store import Store
 from my_evox.strategy_handle import LocalWorkers
@@ -34,6 +35,12 @@ class ToyRunTest(unittest.TestCase):
         iterations: int,
         strategy_model: FakeLLM | None = None,
         problem: Problem | None = None,
+        verbose: bool = False,
+        workers: int = 1,
+        evaluator: Evaluator | None = None,
+        seed: int = 1,
+        target_score: float | None = None,
+        patience: int | None = None,
     ) -> Store:
         """Run the toy problem (W = 2) with fake models, keeping what it prints in self.console.
 
@@ -41,22 +48,26 @@ class ToyRunTest(unittest.TestCase):
         strategy model, the run must never ask for a strategy: the fake one given has no reply
         to give.
         """
+        # The toy problem file is copied only when the run uses the problem it describes
+        problem_file = TOY / "problem.yaml" if problem is None else None
         problem = problem or toy_problem()
+        options = RunOptions(
+            iterations,
+            self.output,
+            seed,
+            "test-run",
+            verbose,
+            workers=workers,
+            target_score=target_score,
+            patience=patience,
+            problem_file=problem_file,
+        )
         if isinstance(solution_model, FakeLLM):
             solution_model = Ensemble([solution_model])
         strategy_models = Ensemble([strategy_model or FakeLLM([])])
         with contextlib.redirect_stdout(self.console):
-            return run(
-                problem,
-                solution_model,
-                strategy_models,
-                toy_evaluator(problem),
-                iterations,
-                self.output,
-                seed=1,
-                run_id="test-run",
-                workers=LocalWorkers(),
-            )
+            evaluator = evaluator or toy_evaluator(problem)
+            return run(problem, solution_model, strategy_models, evaluator, LocalWorkers(), options)
 
     def strategy_lines(self) -> list[dict[str, Any]]:
         """Return the lines of strategies.jsonl, in order."""

@@ -178,6 +178,21 @@ class ProblemTest(unittest.TestCase):
         with self.assertRaisesRegex(ProblemError, "'attempts_per_selection' in the problem file"):
             self.load_text(VALID_FILE + "attempts_per_selection: 0\n")
 
+    def test_a_snapshot_every_10_iterations_unless_set(self) -> None:
+        """my-evolve's default (D41)."""
+        self.assertEqual(self.load_text(VALID_FILE).snapshot_every, 10)
+        self.assertEqual(self.load_text(VALID_FILE + "snapshot_every: 5\n").snapshot_every, 5)
+        with self.assertRaisesRegex(ProblemError, "'snapshot_every' in the problem file"):
+            self.load_text(VALID_FILE + "snapshot_every: 0\n")
+
+    def test_3_errors_in_a_row_stop_a_run_unless_set(self) -> None:
+        """my-evolve's default (ME-D38)."""
+        self.assertEqual(self.load_text(VALID_FILE).max_errors_in_a_row, 3)
+        problem = self.load_text(VALID_FILE + "max_errors_in_a_row: 5\n")
+        self.assertEqual(problem.max_errors_in_a_row, 5)
+        with self.assertRaisesRegex(ProblemError, "'max_errors_in_a_row' in the problem file"):
+            self.load_text(VALID_FILE + "max_errors_in_a_row: 0\n")
+
     def test_the_strategies_time_limits_are_the_plans_unless_set(self) -> None:
         """P2: 5 s per select, 1 s per observe, 60 s for a whole replay."""
         settings = self.load_text(VALID_FILE).strategies
@@ -208,6 +223,17 @@ class ProblemTest(unittest.TestCase):
         self.assertEqual(self.load_text(text).strategies.rank_temperature, 2.5)
         with self.assertRaisesRegex(ProblemError, "'rank_temperature' in the strategies"):
             self.load_text(text.replace("rank_temperature: 2.5", "rank_temperature: 0"))
+
+    def test_directions_are_evolved_unless_set(self) -> None:
+        """D4's ablations: static, or none."""
+        self.assertEqual(self.load_text(VALID_FILE).strategies.directions, "evolved")
+        line = "  tau_relative: 0.5\n"
+        for value in ("static", "none"):
+            text = VALID_FILE.replace(line, f"{line}  directions: {value}\n")
+            self.assertEqual(self.load_text(text).strategies.directions, value)
+        wrong = VALID_FILE.replace(line, f"{line}  directions: some\n")
+        with self.assertRaisesRegex(ProblemError, "'directions' in the strategies"):
+            self.load_text(wrong)
 
     def test_score_clipping_is_off_unless_set(self) -> None:
         """D24: true gives skydiscover's score, for D4's ablation."""

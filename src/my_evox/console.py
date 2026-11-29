@@ -1,9 +1,12 @@
-"""What a run prints on the console: one line per iteration, and the strategy level's events.
-
-Logging, with a log file and a summary at the end, replaces these prints in step 5.1.
+"""The lines a run logs: one per iteration, the strategy level's events, the details verbose
+shows, and the lines of the end-of-run summary.
 """
 
-from my_evox.records import Solution, Usage, format_score
+from collections import Counter
+
+from my_evox.records import Solution, StrategyRecord, Usage, format_score
+from my_evox.store import Store
+from my_evox.strategies import Selection
 
 # The longest error or direction shown on a line; the run folder's files keep the whole text
 MAX_SHOWN_CHARS = 150
@@ -33,6 +36,28 @@ def iteration_line(
 def skipped_line(iteration: int, iterations: int, reason: str) -> str:
     """Return the line printed when an iteration is skipped, saying why."""
     return f"iteration {iteration}/{iterations}: skipped: {short_error(reason)}"
+
+
+def continuing_line(completed: int, iterations: int, best: Solution | None, dropped: int) -> str:
+    """Return the line printed when a run is continued (D42)."""
+    score = format_score(best.score if best else None)
+    line = f"Continuing the run: {completed} of {iterations} iterations done, best {score}"
+    if dropped:
+        line += f"; {dropped} children of unfinished iterations dropped, to be done again"
+    return line
+
+
+def ctrl_c_line(in_flight: int) -> str:
+    """Return the line printed after the first Ctrl+C (ME-D53)."""
+    return (
+        f"Ctrl+C: no new iteration starts; the {in_flight} in progress finish and are saved. "
+        "Press Ctrl+C again to stop at once."
+    )
+
+
+def error_line(iteration: int, iterations: int, error: str) -> str:
+    """Return the line printed when an iteration ends in an error before it has a child."""
+    return f"iteration {iteration}/{iterations}: error: {short_error(error)}"
 
 
 def stagnated_line(strategy_number: int, strategy_score: float | None, window: int) -> str:
@@ -90,11 +115,31 @@ def stand_in_line(strategy_number: int) -> str:
     )
 
 
-def usage_line(role: str, usage: Usage) -> str:
-    """Return the line printed at the end of a run about one role's calls (D6)."""
+def selection_line(iteration: int, selection: Selection, store: Store) -> str:
+    """Return the detail logged for a selection: its parent, change size and inspirations."""
+    parent = store.get(selection.parent_id)
+    scores = [format_score(store.get(other).score) for other in selection.inspiration_ids]
+    return (
+        f"iteration {iteration}: parent {parent.id[:8]} (score {format_score(parent.score)}), "
+        f"change {selection.change}, inspirations: {', '.join(scores) or 'none'}"
+    )
+
+
+def strategies_line(entries: list[StrategyRecord], rejected_attempts: int) -> str:
+    """Return the summary's line on the strategies: how many were deployed, how they ended,
+    and how many attempts at new ones failed their checks."""
+    ended = Counter(entry.reason or "still active" for entry in entries)
+    endings = ", ".join(f"{count} {reason}" for reason, count in ended.items())
+    return (
+        f"Strategies: {len(entries)} deployed ({endings}); {rejected_attempts} attempts rejected."
+    )
+
+
+def usage_line(label: str, usage: Usage) -> str:
+    """Return the summary's line about the calls of one role or one model (D6)."""
     spent = f"${usage.cost:.4f}" if usage.cost is not None else "cost unknown"
     return (
-        f"{role} model: {usage.calls} calls, {usage.input_tokens} tokens in, "
+        f"{label}: {usage.calls} calls, {usage.input_tokens} tokens in, "
         f"{usage.output_tokens} tokens out, {spent}"
     )
 

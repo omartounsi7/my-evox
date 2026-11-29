@@ -166,6 +166,11 @@ depended on Python in my-evolve becomes language-neutral or is done per language
   The full method, the first and the second come first; the others after $K > 1$ is built.
 - The cost of every run is measured and reported (D6).
 - Target-score and patience stops (section 13) are off in these runs.
+- **As built** (step 5.10): `directions: evolved | static | none` in the strategies section of the
+  problem file. With `none`, neither prompt mentions a direction and strategies reply with an analysis
+  and a class only. With `static`, the strategy model writes the direction before the first iteration,
+  from the problem alone (a prompt of its own), into `static_direction.txt`, reused when the run
+  continues; strategies write none, and their prompt says the solution LLM sees the run's direction.
 
 ### D5. Models
 - **Two roles**: the **solution model** writes children (Appendix A); the **strategy model** writes
@@ -228,6 +233,10 @@ Worker threads, as in my-evolve (ME-D36): at most `--workers` iterations at once
 tagged with the strategy that chose its parent and credited to it, even if it finishes after that strategy
 was retired. With several active strategies (D19), workers run iterations of different strategies at the
 same time, all adding to one pool of solutions.
+- **As built** (step 5.3): each iteration in flight keeps the strategy that chose its selection, and
+  each strategy keeps its judge, so that a child finishing after its strategy was retired is judged
+  for it, and updates its entry without moving its deployment's end. A selection's later attempts keep
+  that strategy's direction. Children being evaluated count as duplicates too, as in my-evolve.
 
 ### D10. Running LLM-written code
 Every piece of LLM-written code runs in Docker, never in the main process.
@@ -765,12 +774,21 @@ JSONL files are append-only.
 - The operator texts, written once (D14).
 - `best_program` and the `best/` snapshots, with the solutions' file extension.
 - `run.json`, a copy of the problem file, `log.txt`, as in my-evolve.
+- **As built** (Phase 5): `history.csv` adds the strategy's number and the change size to my-evolve's
+  columns; `run.json` keeps the run's id, seed, fingerprints, W and warm-up, and one record per session;
+  `best/` snapshots every `snapshot_every` iterations (10); a `run.lock` guards the folder.
+  `llm_calls.jsonl` is never trimmed, even when an unfinished iteration's child is dropped on
+  continuing: each call was made and paid for, and strategy records point to its lines.
 
 ### D42. Continuing a run
 Complete, as in my-evolve (ME-D49): the store and the archive are rebuilt from `programs.jsonl` and
 `strategies.jsonl`; every active strategy is rebuilt by replay (D16); the operator texts are reused; the
 scheduler and the stagnation tests are restored, so that a continued run behaves as if it had not stopped.
 *Why:* skydiscover restarts its strategy level from scratch (§11.2).
+- **As built** (step 5.6): W and the warm-up are the first session's, so that a larger `--iterations`
+  extends a run without changing them; strategy records keep `best_start` and `trial_start`, so that
+  each judge, an extra trial (D34) included, is rebuilt from the stored children; the active strategy's
+  generator, like the run's, is reseeded from the seed and the number of solutions.
 
 ### D43. The report
 my-evolve's report (ME-D51), plus, from `strategies.jsonl` and `history.csv`:
@@ -778,6 +796,10 @@ my-evolve's report (ME-D51), plus, from `strategies.jsonl` and `history.csv`:
   Figure 2);
 - a table of strategies: direction, use of each change size, records, iterations, how it ended (as the
   paper's Tables A7 to A9).
+- **As built** (step 5.9): `progress.svg` and `strategies.md` in `RUN_FOLDER/report/`. The plot is
+  SVG written by hand, so that the report needs nothing beyond Python; a deployment's gain is the sum
+  of its records' gains. my-evolve's grids belong to MAP-Elites, and its outputs to an evaluation file
+  with `visualize`: neither applies.
 
 ### D44. Randomness
 As in my-evolve (ME-D39): one generator per run, seeded by `--seed` or by a seed drawn at random, saved in
