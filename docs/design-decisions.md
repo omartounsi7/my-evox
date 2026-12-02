@@ -102,6 +102,11 @@ untouched and lets my-evox change what it takes.
 Any language, so that ALE-Bench-Lite's C++ problems can be run. Strategies are always Python. Whatever
 depended on Python in my-evolve becomes language-neutral or is done per language: the evolve-block markers
 (`#` or `//` comments), the checks before evaluation (D33), and the fingerprint of a solution's code (D40).
+- **As built** (step 7.2): C++ programs (`.cpp`) keep skydiscover's markers, `# EVOLVE-BLOCK-START` and
+  `# EVOLVE-BLOCK-END`, though they are not C++: its ALE programs are written so, and its evaluator
+  removes them before compiling. The best solutions' headers use `//`. The solution prompt's rule for
+  C++ names the compiler (GCC 12, `-std=gnu++20 -O2`, AtCoder's of 2023, with the AtCoder Library, Boost
+  and Eigen) and the time limit the problem states. A C++ problem names no entry functions.
 
 ### D3. Problems and evaluators
 - **Problems**, in order: circle packing in the unit square (26 circles) and MinMaxMinDist (14 points in 3
@@ -132,9 +137,29 @@ depended on Python in my-evolve becomes language-neutral or is done per language
 - **The packages matter**: without scipy, as in Milestone 0's runs, a child of that milestone that uses
   scipy when it can reached a sum of radii of 2.505; with the paper's packages, the same code reaches
   2.631.
-- To check when the plan reaches it: how the `ale_bench` package, which ALE-Bench-Lite's evaluator calls
-  and which is installed separately, runs on this machine (it is believed to judge programs in its own
-  containers).
+- **Checked** (step 7.1): ALE-Bench, which ALE-Bench-Lite's evaluator calls, judges programs in
+  containers of its own (one per case, from `ale-bench:cpp20-202301`), which it starts through the
+  Docker SDK and into which it mounts temporary folders, and it calls `os.getuid()`, which Windows'
+  Python lacks. So the evaluator runs, as the others, in its own Linux container, but one given the
+  Docker socket, root and the network, and a folder of Docker's machine shared at the same path
+  (`evaluation.starts_containers`): Docker resolves the folders ALE-Bench mounts on its own machine.
+  No WSL is needed. The programs themselves run only in ALE-Bench's containers. ALE-Agent's ahc025
+  solution is accepted on its 50 public cases in about 45 s; being seeded from the clock and timed,
+  it scored -3,223,699 and -4,715,251 on two evaluations in a row. `problems/ale/README.md` has the
+  setup.
+- **ALE's statuses** (step 7.3): a program ALE-Bench's judge does not accept on every case keeps
+  the score skydiscover's evaluator gives it, its failed cases counting 0, where higher scores are
+  better (8 of the 10 problems); where lower ones are (ahc025, ahc027), the evaluator gives it the
+  lowest 64-bit integer, and my-evox makes it `invalid`, since that score would swamp the
+  population's statistics. Step 7.1 made every such program `invalid`, but ALE-Agent's ahc025
+  program fails 27 to 74 of its 5,000 private cases (on time, most likely), so about a third of
+  50-case evaluations of a program as good would have been. For the same reason the initial
+  program is evaluated up to 3 times, until it scores.
+- **Checked** (step 7.4): the other nine initial programs score on their public cases, but on this
+  machine (8 laptop cores through Docker Desktop) three exceed their time limits: ahc011 on a case,
+  ahc015 (which takes about 2.1 s per case, by its own work) and ahc027 (`invalid`). Fewer judges
+  at a time do not help. So ALE-Bench-Lite's experiments need a faster machine than this one
+  (`problems/ale/README.md` has each problem's result).
 
 ---
 
@@ -148,6 +173,10 @@ depended on Python in my-evolve becomes language-neutral or is done per language
   - MinMaxMinDist, $d = 3$ (lower is better): 4.21 and 4.18 with GPT-5; 4.17 and 4.16 with Gemini-3-Pro
     (Table 2);
   - ALE-Bench-Lite: average private performance 1958.2 with GPT-5 (Figure 3a).
+    **As built** (step 7.3): `scripts/private_eval.py` scores a run's `best_program.cpp` on a problem's
+    private cases with skydiscover's `private_eval.py`, unchanged, run in a container of the problem's
+    evaluator image: 3 evaluations on the full private set, and their average rank, performance and
+    score. The average private performance is the mean, over the 10 problems, of each one's average.
 - Not exceeding the paper's best scores on the two math problems is acceptable: they already reach the best
   known results.
 - **Ablation studies**, each on the same problems with the same runs as far as the budget allows, each
@@ -666,6 +695,11 @@ stored as `rejected` and not evaluated. Statuses are my-evolve's (ME-D7), mapped
 - **Duplicates of evaluated solutions only**: a rejected solution's fingerprint is not compared, since
   it was never evaluated and its code may differ from a valid program only in comments, the evolve-block
   markers among them.
+- **As built** (step 7.2): a C++ child is compiled and linked, its markers removed as the evaluator
+  removes them, in a container of the run from ALE-Bench's C++20 judge image, with the judge's command
+  at `-O0` (about 3 s for 45 KB); the compiler's first errors are the rejection's reason. A missing
+  `main` fails at linking, so C++ problems need no entry functions. C++ code is never parsed in the
+  run's process: when a reply holds several code blocks, all are taken for C++.
 
 ### D34. Repairing a strategy
 A strategy that fails its checks is sent back in the same conversation: "Your strategy failed: {error}.
@@ -722,6 +756,13 @@ configurations set `diff_based_generation: true`); full rewrites remain availabl
 problem file. Edits stay inside the evolve blocks (every starting program has them).
 *Why:* comparability with the paper (D4); and ALE-Bench-Lite's C++ programs average about 28 KB and reach
 45 KB, so rewriting them in full would cost up to about 12,000 output tokens per child.
+- **As built** (before Milestone 7): a SEARCH text's lines match the parent's without the blank space
+  at their ends. A fifth of the lines of ALE-Agent's programs end with spaces, which models rarely copy:
+  skydiscover would skip such a change, my-evox would reject it.
+- **As built** (after Milestone 7): in C++, whose indentation means nothing, a SEARCH line also
+  matches whatever the spaces at its start; the REPLACE text is used as written. Haiku wrote 7 of
+  Milestone 7's 16 children's SEARCH lines without their indentation, and they were rejected
+  unevaluated. Python's indentation must still match.
 
 ### D38. The solution prompt
 my-evolve's prompt (ME-D25), adapted; its text is Appendix A.
@@ -771,6 +812,10 @@ with no alternative in its role stop the run. A failed solution call ends its it
 - Every solution and every strategy has a **UUID**, its identity, and a **fingerprint**, a SHA-256 of its
   code after a language-neutral normalization, used to detect duplicates. Logs and prompts may show the
   first 8 hexadecimal characters.
+- **As built** (step 7.2): for C++, the normalization drops comments and every space that cannot
+  matter: one is kept only between two words, or between two symbols that would make one operator
+  (`a + +b` is not `a++b`). String and character literals are kept whole; raw string literals are not
+  recognized, which can only weaken the detection of duplicates.
 - **Every record stays in memory** for the whole run: solutions in the store, strategies in the archive.
   The files of D41 are written as records appear and read only when a run continues. A 100-iteration run
   holds about 100 solutions of 10 to 60 KB each: a few megabytes.

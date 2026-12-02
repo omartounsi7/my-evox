@@ -52,6 +52,23 @@ class ApplyChangesTest(unittest.TestCase):
         with self.assertRaisesRegex(DiffError, "does not apply"):
             apply_changes(PARENT, [("a = 1", "a = 3")])
 
+    def test_blank_space_at_the_ends_of_lines_does_not_matter(self) -> None:
+        """Lines of the parent ending with spaces, as a fifth of ALE-Agent's do, match a
+        SEARCH text without them, and the other way round; the REPLACE text is used as it is."""
+        code = "int a = 1; \n  \nint b = 2;\n"
+        changed = apply_changes(code, [("int a = 1;\n\nint b = 2;  ", "int a = 3;\nint b = 2;")])
+        self.assertEqual(changed, "int a = 3;\nint b = 2;\n")
+
+    def test_any_indentation_matches_where_it_means_nothing(self) -> None:
+        """C++: a SEARCH line written without its indentation, as Haiku wrote 7 of Milestone
+        7's, still matches; Python's indentation must match."""
+        code = "int main() {\n    double cool_rate = 0.9999; \n}\n"
+        change = [("double cool_rate = 0.9999;", "    double cool_rate = 0.999;")]
+        expected = "int main() {\n    double cool_rate = 0.999;\n}\n"
+        self.assertEqual(apply_changes(code, change, any_indentation=True), expected)
+        with self.assertRaisesRegex(DiffError, "but with other indentation"):
+            apply_changes(code, change)
+
     def test_the_error_says_why_a_search_text_was_not_found(self) -> None:
         """Milestone 2's misses: other indentation, another solution's code, or neither."""
         with self.assertRaisesRegex(DiffError, "is in the parent, but with other indentation"):

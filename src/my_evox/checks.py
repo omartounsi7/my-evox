@@ -4,9 +4,9 @@ They run in the run's process, without running the child. A child that fails one
 with the status rejected and the reason, and never evaluated, so the mistake costs no
 evaluation.
 
-The solution model may change only the code inside the evolve blocks, between lines such as
-`# EVOLVE-BLOCK-START` and `# EVOLVE-BLOCK-END` (the comment syntax is the solutions'
-language's, D2). So the child's evolve blocks are put back into the initial program's code
+The solution model may change only the code inside the evolve blocks, between the lines
+`# EVOLVE-BLOCK-START` and `# EVOLVE-BLOCK-END`, in C++ programs too, as skydiscover writes them
+(D2). So the child's evolve blocks are put back into the initial program's code
 outside them (with_fixed_code, ME-D12): whatever the model wrote outside the blocks is dropped,
 so leaving that code out of its reply, or changing it, costs nothing. Only broken markers, or
 a different number of blocks, reject the child.
@@ -14,8 +14,9 @@ a different number of blocks, reject the child.
 The checks, in order (check_child), each done as the solutions' language requires (D2):
 1. the reply holds some code;
 2. its evolve blocks are sound, and as many as the initial program's;
-3. the code, with the initial program's fixed code put back, compiles (for Python: parses);
-4. it defines, at its top level, every entry function the problem file names;
+3. the code, with the initial program's fixed code put back, compiles: Python's parses here, and
+   C++'s is compiled by the compiler that judges it, in a container of the run (D33);
+4. it defines, at its top level, every entry function the problem file names, if any;
 5. it is not the same program as an earlier solution: no earlier solution has its fingerprint
    (D40), so comments and spacing alone never make a new program.
 
@@ -23,9 +24,19 @@ Adapted from my-evolve's checks.py at commit 04879a1 (split_evolve_blocks, with_
 check_child).
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 
-from my_evox.languages import fingerprint, line_comment, syntax_error, top_level_functions
+from my_evox.languages import (
+    BLOCK_END,
+    BLOCK_START,
+    fingerprint,
+    syntax_error,
+    top_level_functions,
+)
+
+# A function that returns why code does not compile, or None if it does
+CompileCheck = Callable[[str], str | None]
 
 
 class Rejected(Exception):
@@ -36,13 +47,6 @@ class MarkerError(ValueError):
     """Raised when a program's evolve-block markers are broken; the message says how."""
 
 
-def markers(language: str) -> tuple[str, str]:
-    """Return the lines that open and close an evolve block in language, without the spaces
-    around them."""
-    comment = line_comment(language)
-    return f"{comment} EVOLVE-BLOCK-START", f"{comment} EVOLVE-BLOCK-END"
-
-
 def split_evolve_blocks(code: str, language: str) -> tuple[list[list[str]], list[list[str]]]:
     """Return the lines outside the evolve blocks and the lines inside them.
 
@@ -50,7 +54,7 @@ def split_evolve_blocks(code: str, language: str) -> tuple[list[list[str]], list
     the first block, between blocks, and after the last. Raises MarkerError if a start comes
     inside a block, an end without a start, a start without an end, or if there is no block.
     """
-    start, end = markers(language)
+    start, end = BLOCK_START, BLOCK_END
     outside: list[list[str]] = []
     blocks: list[list[str]] = []
     current: list[str] = []
@@ -108,32 +112,36 @@ def check_child(
     language: str,
     entry_functions: Sequence[str],
     known_fingerprints: Mapping[str, str],
+    compile_error: CompileCheck | None = None,
 ) -> str:
     """Run the checks of D33 on a child's code, in order, and return the code to evaluate: its
     evolve blocks inside the initial program's fixed code.
 
     known_fingerprints gives, for the fingerprint of each earlier solution, that solution's
-    id. Raises Rejected, with the reason, at the first check the child fails.
+    id. compile_error says why code does not compile; by default, Python's parser. Raises
+    Rejected, with the reason, at the first check the child fails.
     """
     if not code.strip():
         raise Rejected("no code in the reply")
     fixed = with_fixed_code(code, initial_code, language)
-    check_compiles(fixed, language)
+    check_compiles(fixed, compile_error or partial(syntax_error, language=language))
     check_entry_functions(fixed, language, entry_functions)
     check_new(fixed, language, known_fingerprints)
     return fixed
 
 
-def check_compiles(code: str, language: str) -> None:
-    """Raise Rejected if code does not compile in its language."""
-    error = syntax_error(code, language)
+def check_compiles(code: str, compile_error: CompileCheck) -> None:
+    """Raise Rejected if code does not compile, as compile_error tells."""
+    error = compile_error(code)
     if error is not None:
         raise Rejected(f"the program does not compile: {error}")
 
 
 def check_entry_functions(code: str, language: str, entry_functions: Sequence[str]) -> None:
     """Raise Rejected if code, which compiles, does not define every entry function at its top
-    level."""
+    level. A problem without entry functions, as a C++ one, needs none."""
+    if not entry_functions:
+        return
     defined = top_level_functions(code, language)
     missing = [name for name in entry_functions if name not in defined]
     if missing:

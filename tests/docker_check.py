@@ -12,3 +12,9 @@ def docker_is_available() -> bool:
         return False
     result = subprocess.run(["docker", "info"], capture_output=True, check=False)
     return result.returncode == 0
+
+
+def image_exists(tag: str) -> bool:
+    """Return True if the image is on this machine; Docker must be available."""
+    result = subprocess.run(["docker", "image", "inspect", tag], capture_output=True, check=False)
+    return result.returncode == 0

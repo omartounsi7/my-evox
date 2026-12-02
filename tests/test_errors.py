@@ -14,6 +14,7 @@ from toy_runs import ToyRunTest
 
 from my_evox.evaluator import Evaluator, LocalRunner
 from my_evox.llm import LLMError
+from my_evox.loop import RunError
 from my_evox.problem import Problem
 from my_evox.records import Result, Status
 
@@ -114,6 +115,37 @@ class ErrorsTest(ToyRunTest):
         self.assertEqual(child.result.status, Status.ERROR)
         self.assertEqual(child.result.error, "the checks failed: RuntimeError('checks broke')")
         self.assertIn("return 5", child.code)
+
+
+class MissingEvaluator(Evaluator):
+    """The toy's evaluator, whose first misses evaluations give the status invalid, as a timed
+    program missing a case's time limit would."""
+
+    def __init__(self, misses: int) -> None:
+        super().__init__(LocalRunner(toy_problem()))
+        self.misses: int = misses
+        self.evaluations: int = 0
+
+    def evaluate(self, code: str) -> Result:
+        """Evaluate the code, unless the evaluation is one of the first misses."""
+        self.evaluations += 1
+        if self.evaluations <= self.misses:
+            return Result.failure(Status.INVALID, "the judge's result is TIME_LIMIT_EXCEEDED")
+        return super().evaluate(code)
+
+
+class InitialProgramTest(ToyRunTest):
+    def test_an_initial_program_that_misses_once_is_evaluated_again(self) -> None:
+        evaluator = MissingEvaluator(misses=1)
+        store = self.run_toy(FakeLLM([BETTER]), 1, evaluator=evaluator)
+        self.assertEqual(store.all()[0].result.status, Status.OK)
+        self.assertIn("the initial program gets no score", self.console.getvalue())
+
+    def test_a_run_stops_after_three_evaluations_without_a_score(self) -> None:
+        evaluator = MissingEvaluator(misses=3)
+        with self.assertRaisesRegex(RunError, "the initial program gets no score: the judge's"):
+            self.run_toy(FakeLLM([BETTER]), 1, evaluator=evaluator)
+        self.assertEqual(evaluator.evaluations, 3)
 
 
 if __name__ == "__main__":

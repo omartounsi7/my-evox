@@ -21,7 +21,7 @@ import textwrap
 from dataclasses import dataclass
 
 from my_evox.diffs import REWRITE, DiffError, apply_changes, extract_changes
-from my_evox.languages import parses, same_program
+from my_evox.languages import CPP, parses, same_program
 
 # A code block: a line starting with three backticks (and an optional language name), the
 # code, and a line holding only three backticks. Backticks inside the code that do not stand
@@ -79,7 +79,8 @@ def parse_reply(
     if edit_format == REWRITE:
         return ParsedReply(extract_code(rest, language, parent_code), description)
     try:
-        code = apply_changes(parent_code, extract_changes(rest), others)
+        changes = extract_changes(rest)
+        code = apply_changes(parent_code, changes, others, any_indentation=language == CPP)
     except DiffError as error:
         return ParsedReply("", description, str(error))
     return ParsedReply(code, description)

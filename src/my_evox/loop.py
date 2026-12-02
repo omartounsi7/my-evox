@@ -141,6 +141,10 @@ RETRIED_STATUSES = (Status.REJECTED, Status.FAILED, Status.TIMEOUT, Status.INVAL
 # How long the main thread waits for a finished task before looking again, in seconds: short,
 # so that Ctrl+C reaches it promptly
 WAIT_SECONDS = 0.1
+# The most evaluations of the initial program until one scores: a program that searches until a
+# time limit can miss a case's limit in one evaluation and not in the next (ALE-Agent's ahc025
+# program fails about 1 case in 120, so about a third of its 50-case evaluations)
+INITIAL_EVALUATIONS = 3
 # Why a strategy is retired
 STAGNATED = "stagnated"
 STARVED = "starved"
@@ -511,13 +515,18 @@ class Run:
         """Return the initial program, evaluated.
 
         Raises RunError if its evolve blocks are broken (every child's are checked against
-        them), or if it gets no score.
+        them), or if it gets no score in INITIAL_EVALUATIONS evaluations.
         """
         try:
             split_evolve_blocks(self.initial_code, self.problem.language)
         except MarkerError as error:
             raise RunError(f"the initial program's evolve blocks are broken: {error}") from None
         result = self.evaluator.evaluate(self.initial_code)
+        for _ in range(INITIAL_EVALUATIONS - 1):
+            if result.works:
+                break
+            logger.info(console.initial_again_line(result.error or result.status.value))
+            result = self.evaluator.evaluate(self.initial_code)
         if not result.works:
             raise RunError(f"the initial program gets no score: {result.error}")
         code_fingerprint = fingerprint(self.initial_code, self.problem.language)
@@ -1014,7 +1023,12 @@ class Run:
         known = {**self.store.fingerprints, **self.pending}
         try:
             code = check_child(
-                parsed.code, self.initial_code, problem.language, problem.entry_functions, known
+                parsed.code,
+                self.initial_code,
+                problem.language,
+                problem.entry_functions,
+                known,
+                self.evaluator.compile_error,
             )
         except Rejected as rejection:
             return str(rejection)

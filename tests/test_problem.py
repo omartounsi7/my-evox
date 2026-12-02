@@ -156,6 +156,13 @@ class ProblemTest(unittest.TestCase):
                 with self.assertRaisesRegex(ProblemError, "'timeout' in the evaluation section"):
                     self.load_text(VALID_FILE.replace("timeout: 20", f"timeout: {value}"))
 
+    def test_an_evaluator_starts_no_containers_unless_set(self) -> None:
+        self.assertFalse(self.load_text(VALID_FILE).evaluation.starts_containers)
+        given = VALID_FILE.replace("timeout: 20", "timeout: 20\n  starts_containers: true")
+        self.assertTrue(self.load_text(given).evaluation.starts_containers)
+        with self.assertRaisesRegex(ProblemError, "'starts_containers' in the evaluation"):
+            self.load_text(given.replace("true", "yes please"))
+
     def test_the_prompt_section_is_optional(self) -> None:
         self.assertEqual(self.load_text(VALID_FILE).prompt.max_result_chars, 2000)
         problem = self.load_text(VALID_FILE + "prompt:\n  max_result_chars: 300\n")

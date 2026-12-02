@@ -1,0 +1,6 @@
+# my-evox: ALE-Bench, which skydiscover's ALE evaluator calls; skydiscover installs it apart, as
+# ALE-Bench's README says, with its eval extra, without which ale_bench_eval does not import.
+# Pinned to one commit of its main branch (1 December 2026). tenacity is imported by
+# ale_bench_eval.safe_ale_session but missing from ALE-Bench's dependencies.
+ale_bench[eval] @ https://github.com/SakanaAI/ALE-Bench/archive/8ba16e6baf743aa8736516c45d1c52afdbd4de99.tar.gz
+tenacity

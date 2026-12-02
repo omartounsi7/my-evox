@@ -6,7 +6,7 @@ import unittest
 from fakes import FakeLLM
 
 from my_evox.diffs import DIFF, REWRITE
-from my_evox.languages import PYTHON
+from my_evox.languages import CPP, PYTHON
 from my_evox.llm import LLMError
 from my_evox.prompt import Prompt
 from my_evox.replies import ParsedReply, parse_reply
@@ -199,6 +199,14 @@ class DiffReplyTest(unittest.TestCase):
     def test_a_whole_program_is_no_change(self) -> None:
         parsed = parse_reply(f"{FENCE}python\na = 5\n{FENCE}", PYTHON, self.PARENT, DIFF)
         self.assertEqual(parsed.error, "the reply holds no SEARCH/REPLACE change")
+
+    def test_cpp_search_lines_match_whatever_their_indentation(self) -> None:
+        """C++ indentation means nothing; Python's does."""
+        parent = "int main() {\n    int x = 1;\n}\n"
+        reply = "<<<<<<< SEARCH\nint x = 1;\n=======\n    int x = 2;\n>>>>>>> REPLACE\n"
+        parsed = parse_reply(reply, CPP, parent, DIFF)
+        self.assertEqual(parsed.code, "int main() {\n    int x = 2;\n}\n")
+        self.assertIn("other indentation", parse_reply(reply, PYTHON, parent, DIFF).error or "")
 
 
 class FakeLLMTest(unittest.TestCase):

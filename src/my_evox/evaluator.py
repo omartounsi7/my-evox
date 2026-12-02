@@ -12,7 +12,10 @@ ends with a status (D8, D33):
     ok        the status is "success", the validity is not 0, and the score is a number
     failed    the evaluator reports an error of the program (any status but "success"), or the
               evaluation was killed, most likely for using too much memory
-    invalid   the validity is 0, or the score is not a finite number: the answer breaks the rules
+    invalid   the validity is 0, or the score is not a finite number: the answer breaks the rules;
+              or the score is the mark skydiscover's ALE evaluator gives a program its judge did
+              not accept on every case (a wrong answer, a time limit or a crash on one case, or
+              code that does not compile), where lower scores are better
     timeout   the evaluation ran past the problem's time limit, or the evaluator stopped the
               program at its own (status "timeout")
     error     the evaluator itself broke: it exited with an error code, or printed no JSON
@@ -34,12 +37,21 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
+from my_evox.languages import language_of, syntax_error
 from my_evox.problem import Problem
 from my_evox.records import Result, Status
 
 # The longest part of the evaluator's error output kept in an error message: the end of a
 # traceback says what went wrong
 MAX_ERROR_CHARS = 2000
+# The judge's result of a program accepted on every case, in ALE-Bench's reports (D3)
+ACCEPTED = "ACCEPTED"
+# The score skydiscover's ALE evaluator gives a program its judge did not accept on every case,
+# for a problem whose lower scores are better: the lowest 64-bit integer. Such a child is
+# invalid, since that score would swamp the population's statistics. Where higher scores are
+# better, the evaluator scores the program, its failed cases counting 0, and so does my-evox, as
+# the paper's runs did: ALE-Agent's own programs fail about 1 case in 120 on time.
+NOT_ACCEPTED_SCORE = -(2**63)
 
 
 @dataclass(frozen=True)
@@ -77,6 +89,11 @@ class Runner(ABC):
     @abstractmethod
     def close(self) -> None:
         """Stop whatever the runner started."""
+
+    def compile_error(self, code: str) -> str | None:
+        """Return why a program does not compile, or None (D33): Python's parser says, here;
+        C++ programs pass, unless the runner compiles them (ContainerRunner does)."""
+        return syntax_error(code, language_of(Path(f"program{self.extension}")))
 
     def __enter__(self) -> Self:
         return self
@@ -140,6 +157,10 @@ class Evaluator:
 
     def __init__(self, runner: Runner) -> None:
         self.runner: Runner = runner
+
+    def compile_error(self, code: str) -> str | None:
+        """Return why a program does not compile, or None, as its runner tells (D33)."""
+        return self.runner.compile_error(code)
 
     def evaluate(self, code: str) -> Result:
         """Run the evaluator on the code, and return the result, with how long it took."""
@@ -217,7 +238,22 @@ def judged_report(report: dict[str, Any], stderr: str) -> Result:
     if metrics.get("validity") == 0:
         message = explanation or "the evaluator found the answer invalid"
         return Result.failure(Status.INVALID, message, metrics)
+    if report.get("combined_score") == NOT_ACCEPTED_SCORE:
+        message = judge_rejection(texts_in(report.get("artifacts")))
+        return Result.failure(Status.INVALID, message, metrics)
     return scored_result(report.get("combined_score"), metrics)
+
+
+def judge_rejection(artifacts: dict[str, str]) -> str:
+    """Return why a judge did not accept the program on every case: its result, its message,
+    and what the program printed on stderr for the first case it failed."""
+    judgement = artifacts.get("judge_result", "unknown")
+    parts = [f"the judge's result is {judgement}"]
+    if artifacts.get("message"):
+        parts.append(f"its message: {artifacts['message']}")
+    if artifacts.get("standard_error"):
+        parts.append(f"the program's standard error: {artifacts['standard_error']}")
+    return "; ".join(parts)[:MAX_ERROR_CHARS]
 
 
 def scored_result(score: Any, metrics: dict[str, float]) -> Result:

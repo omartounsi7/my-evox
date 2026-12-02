@@ -113,6 +113,38 @@ class OutputTest(unittest.TestCase):
         stdout = '{"status": "success", "metrics": {"validity": 1}}'
         self.assertEqual(result_from_run(output(stdout), 360).status, Status.ERROR)
 
+    def test_a_program_the_judge_accepted_on_every_case_gets_its_score(self) -> None:
+        """ALE-Bench's report, through skydiscover's wrapper (D3)."""
+        artifacts = '{"judge_result": "ACCEPTED", "standard_error": "Score = 9", "message": ""}'
+        stdout = f'{{"status": "success", "combined_score": -3.5, "artifacts": {artifacts}}}'
+        result = result_from_run(output(stdout), 360)
+        self.assertEqual((result.status, result.score), (Status.OK, -3.5))
+
+    def test_a_program_the_judge_did_not_accept_is_invalid_where_lower_is_better(self) -> None:
+        """skydiscover's evaluator gives it the lowest 64-bit integer: not a score."""
+        artifacts = (
+            '{"judge_result": "WRONG_ANSWER", "message": "Illegal output: 7 is not a set", '
+            '"standard_error": "q = 3"}'
+        )
+        score = -(2**63)
+        stdout = f'{{"status": "success", "combined_score": {score}, "artifacts": {artifacts}}}'
+        result = result_from_run(output(stdout), 360)
+        self.assertEqual(result.status, Status.INVALID)
+        self.assertIsNone(result.score)
+        expected = (
+            "the judge's result is WRONG_ANSWER; its message: Illegal output: 7 is not a set; "
+            "the program's standard error: q = 3"
+        )
+        self.assertEqual(result.error, expected)
+
+    def test_where_higher_is_better_its_failed_cases_count_0(self) -> None:
+        """As skydiscover's evaluator scores it; the judge's result is kept with the results."""
+        artifacts = '{"judge_result": "TIME_LIMIT_EXCEEDED", "message": "", "standard_error": ""}'
+        stdout = f'{{"status": "success", "combined_score": 4120.5, "artifacts": {artifacts}}}'
+        result = result_from_run(output(stdout), 360)
+        self.assertEqual((result.status, result.score), (Status.OK, 4120.5))
+        self.assertEqual(result.artifacts["judge_result"], "TIME_LIMIT_EXCEEDED")
+
     def test_an_exit_code_other_than_zero_is_an_error_whatever_was_printed(self) -> None:
         stdout = '{"status": "success", "combined_score": 1.0}'
         result = result_from_run(output(stdout, "Traceback: it broke", 1), 360)

@@ -7,13 +7,20 @@ new image. A run starts one long-lived container from it. Each child is copied i
 container's /tmp and evaluated there by evaluate.sh, as skydiscover does, within the problem's
 time limit.
 
+C++ solutions are compiled before they are evaluated (D33), in a container of the run started
+from the image of ALE-Bench's C++20 judge, with its compiler and flags.
+
 Strategies: each strategy's worker runs in a container of its own, from an image holding Python
 and its standard library only (strategy_image/), with the my_evox package mounted read-only. The
 container lives as long as the worker, which talks to the run through its standard input and
 output, and is removed when the worker ends.
 
 Every container has no network, a read-only file system except /tmp, limits on memory and
-processes, and no privileges, so that whatever the models' code does stays inside it. Every
+processes, and no privileges, so that whatever the models' code does stays inside it. One
+exception: an evaluator that judges programs in containers of its own, as ALE-Bench's does
+(evaluation.starts_containers, D3), runs as root with the Docker socket and the network, and
+shares a folder with those containers at the same path, since Docker resolves the folders they
+mount on its own machine; the programs themselves run only in those containers. Every
 container is labelled with the run's id. The run removes all of them when it stops, and at
 start-up removes any left by an earlier session of the same run, so that none outlives its run.
 """
@@ -26,6 +33,7 @@ import uuid
 from pathlib import Path
 
 from my_evox.evaluator import Runner, RunOutput
+from my_evox.languages import CPP, without_markers
 from my_evox.problem import Problem
 from my_evox.strategy_handle import WorkerLauncher
 
@@ -43,6 +51,28 @@ RUN_LABEL = "my-evox.run"
 MEMORY_LIMIT = "2g"
 MAX_PROCESSES = 256
 TMP_SIZE = "512m"
+# The folder an evaluator that starts containers shares with them, on Docker's machine and in
+# its container alike: not under /tmp, which Docker Desktop's machine mounts without the right
+# to run programs, as ALE-Bench's tools and the programs it compiles must be
+SHARED_FOLDER = "/var/lib/my-evox-shared"
+# The image C++ programs are compiled in before they are evaluated (D33): ALE-Bench's C++20
+# judge, under the name ALE-Bench gives it (problems/ale/README.md says how to get it)
+CPP_COMPILER_IMAGE = "ale-bench:cpp20-202301"
+# The command that compiles a C++ program read from standard input: ALE-Bench's for C++20
+# (AtCoder's of 2023, in its judge_command_profiles.py) at -O0, which finds the same errors as
+# its -O2 in less time, linking included (a missing main), the program written nowhere
+CPP_COMPILE_COMMAND = [
+    "g++-12", "-std=gnu++20", "-O0", "-DONLINE_JUDGE", "-DATCODER", "-mtune=native",
+    "-march=native", "-fconstexpr-depth=2147483647", "-fconstexpr-loop-limit=2147483647",
+    "-fconstexpr-ops-limit=2147483647", "-I/opt/ac-library", "-I/opt/boost/gcc/include",
+    "-L/opt/boost/gcc/lib", "-I/usr/include/eigen3", "-o", "/dev/null", "-x", "c++", "-",
+    "-lgmpxx", "-lgmp",
+]  # fmt: skip
+# Seconds one compilation may take: a program of 45 KB takes about 3
+COMPILE_SECONDS = 120
+# The longest part of the compiler's errors kept as a rejection's reason: the first errors
+# are the ones to fix
+MAX_COMPILER_ERROR_CHARS = 2000
 # Where skydiscover's Dockerfiles put the evaluator, and the mode its evaluate.sh receives
 EVALUATE_SCRIPT = "/benchmark/evaluate.sh"
 EVALUATION_MODE = "train"
@@ -115,12 +145,21 @@ class DockerWorkers(WorkerLauncher):
 class ContainerRunner(Runner):
     """Runs a problem's evaluator inside one long-lived container (D10)."""
 
-    def __init__(self, container_id: str, run_id: str, extension: str, time_limit: float) -> None:
+    def __init__(
+        self,
+        container_id: str,
+        run_id: str,
+        extension: str,
+        time_limit: float,
+        compiler: "CppCompiler | None" = None,
+    ) -> None:
         super().__init__(extension, time_limit)
         # The container the evaluations run in
         self.container_id: str = container_id
         # The run's id, which labels its containers
         self.run_id: str = run_id
+        # What compiles C++ programs before they are evaluated; None for Python's
+        self.compiler: CppCompiler | None = compiler
 
     @classmethod
     def start(cls, problem: Problem, run_id: str) -> "ContainerRunner":
@@ -132,9 +171,17 @@ class ContainerRunner(Runner):
         image = ensure_image(problem.evaluator_folder)
         # Containers left by an earlier session of this run, if it was killed, go first.
         remove_run_containers(run_id)
-        container_id = start_container(image, run_id)
+        container_id = start_container(image, run_id, problem.evaluation.starts_containers)
+        compiler = CppCompiler.start(run_id) if problem.language == CPP else None
         extension = problem.initial_program.suffix
-        return cls(container_id, run_id, extension, problem.evaluation.timeout)
+        return cls(container_id, run_id, extension, problem.evaluation.timeout, compiler)
+
+    def compile_error(self, code: str) -> str | None:
+        """Return why a program does not compile, or None: C++ programs are compiled in the
+        compiler's container, Python's parsed here."""
+        if self.compiler is not None:
+            return self.compiler.error(code)
+        return super().compile_error(code)
 
     def run(self, code: str) -> RunOutput:
         """Copy the code into the container's /tmp, run evaluate.sh on it, and remove it."""
@@ -173,6 +220,40 @@ class ContainerRunner(Runner):
     def close(self) -> None:
         """Stop and remove every container of the run."""
         remove_run_containers(self.run_id)
+
+
+class CppCompiler:
+    """Compiles C++ programs before they are evaluated (D33), in a long-lived container of the
+    run, isolated as the evaluator's, from the image of ALE-Bench's C++20 judge."""
+
+    def __init__(self, container_id: str) -> None:
+        # The container the compilations run in
+        self.container_id: str = container_id
+
+    @classmethod
+    def start(cls, run_id: str) -> "CppCompiler":
+        """Start the compiler's container, labelled with the run's id. Raises ContainerError
+        if the judge's image is not on this machine, or if the container does not start."""
+        inspected = docker(["image", "inspect", CPP_COMPILER_IMAGE], DOCKER_COMMAND_SECONDS)
+        if inspected.returncode != 0:
+            raise ContainerError(
+                f"the image {CPP_COMPILER_IMAGE}, which compiles C++ programs, is not on this "
+                "machine: problems/ale/README.md says how to get it"
+            )
+        return cls(start_container(CPP_COMPILER_IMAGE, run_id))
+
+    def error(self, code: str) -> str | None:
+        """Return the compiler's errors for a program, the evolve-block markers removed as the
+        evaluator removes them; None if it compiles and links."""
+        command = ["exec", "--interactive", self.container_id, *CPP_COMPILE_COMMAND]
+        try:
+            compiled = docker(command, COMPILE_SECONDS, input_text=without_markers(code))
+        except subprocess.TimeoutExpired:
+            return f"the compiler did not finish within {COMPILE_SECONDS} s"
+        if compiled.returncode == 0:
+            return None
+        errors = compiled.stderr.strip() or f"the compiler exited with {compiled.returncode}"
+        return errors[:MAX_COMPILER_ERROR_CHARS]
 
 
 def run_output(
@@ -243,13 +324,13 @@ def folder_hash(folder: Path) -> str:
     return digest.hexdigest()[:16]
 
 
-def start_container(image: str, run_id: str) -> str:
-    """Start the run's container from the image, idle until evaluations are run in it.
+def start_container(image: str, run_id: str, starts_containers: bool = False) -> str:
+    """Start the run's container from the image, idle until evaluations are run in it; with
+    starts_containers, one whose evaluator starts containers of its own.
 
     Returns the container's id. Raises ContainerError if it does not start.
     """
     isolation = [
-        "--network", "none",
         "--read-only",
         "--tmpfs", f"/tmp:rw,exec,size={TMP_SIZE}",
         "--memory", MEMORY_LIMIT,
@@ -257,16 +338,35 @@ def start_container(image: str, run_id: str) -> str:
         "--pids-limit", str(MAX_PROCESSES),
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
-        "--user", "65534:65534",
         # Libraries that write caches into the home folder find one they may write to.
         "--env", "HOME=/tmp",
     ]  # fmt: skip
+    isolation += container_starter() if starts_containers else ["--network", "none"]
+    if not starts_containers:
+        isolation += ["--user", "65534:65534"]
     command = ["run", "--detach", "--rm", "--label", f"{RUN_LABEL}={run_id}", *isolation]
     command += ["--entrypoint", "sleep", image, "infinity"]
     started = docker(command, DOCKER_COMMAND_SECONDS)
     if started.returncode != 0:
         raise ContainerError(f"the evaluator's container did not start: {tail(started)}")
     return started.stdout.strip()
+
+
+def container_starter() -> list[str]:
+    """Return the options of an evaluator's container that starts containers of its own (D3).
+
+    It runs as root, the owner of the Docker socket, with the network, which ALE-Bench needs to
+    fetch a problem's data the first time. The shared folder holds the temporary folders it
+    mounts into its containers, and its cache (the problems' data and their built tools), kept
+    from one run to the next.
+    """
+    return [
+        "--user", "0:0",
+        "--volume", "/var/run/docker.sock:/var/run/docker.sock",
+        "--volume", f"{SHARED_FOLDER}:{SHARED_FOLDER}",
+        "--env", f"TMPDIR={SHARED_FOLDER}",
+        "--env", f"ALE_BENCH_CACHE={SHARED_FOLDER}/cache",
+    ]  # fmt: skip
 
 
 def run_containers(run_id: str) -> list[str]:

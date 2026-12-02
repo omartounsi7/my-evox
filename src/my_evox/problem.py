@@ -6,8 +6,9 @@ in YAML, holds the rest. For now it holds:
     name: circle_packing                     # names the problem in messages
     description: |                           # what the program must do, shown to the
       ...                                    #   solution model in every prompt
-    entry_functions: [run_packing]           # the functions every child must define at its
-                                             #   top level (D33)
+    entry_functions: [run_packing]           # optional: the functions every child must define
+                                             #   at its top level (D33); none if absent, as for
+                                             #   a C++ problem, which may name none
     attempts_per_selection: 3                # optional: the most attempts at one selection,
                                              #   each an iteration (D35); 3 if absent
     snapshot_every: 10                       # optional: the completed iterations between two
@@ -40,6 +41,10 @@ in YAML, holds the rest. For now it holds:
     evaluation:
       timeout: 360                           # seconds an evaluation may take; over it, the
                                              #   child gets the status timeout
+      starts_containers: false               # optional: true for an evaluator that judges
+                                             #   programs in containers of its own, such as
+                                             #   ALE-Bench's (D3); its container then gets the
+                                             #   Docker socket (false)
     strategies:                              # optional, as each of its keys
       window: 5                              # W: a strategy stagnates when none of its last
                                              #   W children set a record (D25); 10% of the
@@ -94,7 +99,7 @@ from typing import Any
 import yaml
 
 from my_evox.diffs import DIFF, EDIT_FORMATS
-from my_evox.languages import UnknownLanguageError, language_of
+from my_evox.languages import CPP, UnknownLanguageError, language_of
 from my_evox.operators import GENERATED, OPERATOR_TEXT_KINDS
 
 # The file every evaluator folder must hold: the script that scores one program (D3)
@@ -194,6 +199,9 @@ class EvaluationSettings:
 
     # The longest an evaluation may take, in seconds
     timeout: float
+    # True for an evaluator that judges programs in containers of its own, as ALE-Bench's does
+    # (D3): its container gets the Docker socket, and a folder those containers share with it
+    starts_containers: bool = False
 
 
 @dataclass(frozen=True)
@@ -317,8 +325,9 @@ class Problem:
         top = checked_section(
             data,
             "the problem file",
-            required={"name", "description", "entry_functions", "llm", "evaluation"},
+            required={"name", "description", "llm", "evaluation"},
             optional={
+                "entry_functions",
                 "prompt",
                 "attempts_per_selection",
                 "snapshot_every",
@@ -339,10 +348,11 @@ class Problem:
         packages = (
             checked_packages(top, "packages", "the problem file") if "packages" in top else ()
         )
+        entry_functions = checked_entry_functions(top, initial_program)
         return cls(
             name=checked_text(top, "name", "the problem file"),
             description=checked_text(top, "description", "the problem file"),
-            entry_functions=checked_names(top, "entry_functions", "the problem file"),
+            entry_functions=entry_functions,
             initial_program=initial_program,
             evaluator_folder=evaluator_folder,
             llm=build_llm(top["llm"]),
@@ -445,8 +455,16 @@ def optional_price(section: dict[str, Any], key: str, where: str) -> float | Non
 def build_evaluation(section: Any) -> EvaluationSettings:
     """Return the settings of the evaluation section, checked."""
     where = "the evaluation section"
-    evaluation = checked_section(section, where, required={"timeout"})
-    return EvaluationSettings(timeout=checked_positive_number(evaluation, "timeout", where))
+    evaluation = checked_section(
+        section, where, required={"timeout"}, optional={"starts_containers"}
+    )
+    starts_containers = False
+    if "starts_containers" in evaluation:
+        starts_containers = checked_flag(evaluation, "starts_containers", where)
+    return EvaluationSettings(
+        timeout=checked_positive_number(evaluation, "timeout", where),
+        starts_containers=starts_containers,
+    )
 
 
 def build_prompt(section: Any) -> PromptSettings:
@@ -549,6 +567,18 @@ def checked_text(section: dict[str, Any], key: str, where: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ProblemError(f"{key!r} in {where} must be some text")
     return value
+
+
+def checked_entry_functions(top: dict[str, Any], initial_program: Path) -> tuple[str, ...]:
+    """Return the entry functions the problem file names, none if it names none. Raises
+    ProblemError for a C++ problem that names some: my-evox cannot find C++ functions, and the
+    compile check, which links the program, finds a missing main (D33)."""
+    if "entry_functions" not in top:
+        return ()
+    names = checked_names(top, "entry_functions", "the problem file")
+    if language_of(initial_program) == CPP:
+        raise ProblemError("a C++ problem names no entry_functions: its programs are linked")
+    return names
 
 
 def checked_names(section: dict[str, Any], key: str, where: str) -> tuple[str, ...]:

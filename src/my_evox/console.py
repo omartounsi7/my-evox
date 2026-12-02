@@ -95,6 +95,11 @@ def vacated_line(strategy_number: int) -> str:
     )
 
 
+def initial_again_line(error: str) -> str:
+    """Return the line printed when the initial program gets no score, and is evaluated again."""
+    return f"the initial program gets no score ({one_line(error)}); evaluating it again"
+
+
 def filling_line(slot: int) -> str:
     """Return the line printed when an empty slot is filled with a new strategy (D21)."""
     return f"slot {slot} is empty: writing a new strategy"
