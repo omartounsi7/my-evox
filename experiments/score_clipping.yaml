@@ -1,0 +1,3 @@
+# D4's third ablation: skydiscover's strategy score, a score without records clipped to 0 (D24).
+strategies:
+  score_clipping: true

@@ -1,0 +1,5 @@
+# D4's fourth ablation, its second half: two strategies active at once, the bandit giving more
+# iterations to the one whose recent children ranked higher (D20).
+strategies:
+  active_strategies: 2
+  scheduler: bandit

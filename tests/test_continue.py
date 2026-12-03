@@ -79,6 +79,17 @@ class ContinueTest(ToyRunTest):
         system = info["sessions"][1]["system_messages"]["strategy"]
         self.assertIn("A new strategy is judged once it has 1 children.", system)
 
+    def test_other_models_than_the_last_sessions_are_warned_of(self) -> None:
+        """As when a run of the experiments is continued without experiments/gpt5.yaml; the
+        same models are not."""
+        replies = [toy_reply(f"return {number}") for number in range(2, 6)]
+        self.run_toy(FakeLLM(replies[:2]), iterations=2)
+        self.run_toy(FakeLLM(replies[2:3]), iterations=3)
+        self.assertNotIn("Warning: the models", self.console.getvalue())
+        self.run_toy(FakeLLM(replies[3:], name="other-model"), iterations=4)
+        expected = "Warning: the models are not the last session's (solution: fake-model -> other"
+        self.assertIn(expected, self.console.getvalue())
+
     def test_the_active_strategy_survives(self) -> None:
         """Strategy 1, deployed in the first session, chooses the second's iterations."""
         model = FakeLLM([BETTER, RAISES, RAISES_AGAIN, EVEN_BETTER])

@@ -5,16 +5,21 @@ inspirations and the size of a change are chosen) is itself written and rewritte
 goes.
 
 The design is in [docs/design-decisions.md](docs/design-decisions.md), how the authors' code implements
-EvoX in [docs/evox-in-code.md](docs/evox-in-code.md), and the order in which my-evox is built in
-[docs/implementation-plan.md](docs/implementation-plan.md).
+EvoX in [docs/evox-in-code.md](docs/evox-in-code.md), the order in which my-evox is built in
+[docs/implementation-plan.md](docs/implementation-plan.md), and how the result differs from the
+authors' code in [docs/differences.md](docs/differences.md). Its two loops are followed step by
+step, with an example, beside the authors' in
+[docs/solution-loops-compared.md](docs/solution-loops-compared.md) and
+[docs/strategy-loops-compared.md](docs/strategy-loops-compared.md).
 
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `src/my_evox/` | The package |
-| `problems/` | The problems, one folder each, taken from skydiscover's benchmarks |
-| `scripts/` | Files you launch directly: `run.py` |
+| `problems/` | The problems, one folder each, taken from skydiscover's benchmarks: the two math problems, and ALE-Bench-Lite's ten in `problems/ale/` |
+| `experiments/` | The experiments' overlays (GPT-5, the ablations) and their commands |
+| `scripts/` | Files you launch directly: `run.py`, `report.py`, `summary.py`, `private_eval.py` |
 | `tests/` | Automatic checks, and the toy problem they run (`tests/toy/`) |
 | `docs/` | The design and the plan |
 | `pyproject.toml` | Project description and tool settings |
@@ -83,11 +88,17 @@ otherwise, and a circle-packing prompt with four other solutions takes 6,000 tok
 
 The other problem, MinMaxMinDist in 3 dimensions, runs the same way from `problems/min_max_min_dist_3/`.
 Each problem's README says where its files come from and how its score compares with the paper's.
+ALE-Bench-Lite's C++ problems need a one-time setup and one worker: see `problems/ale/README.md`.
+
+An overlay, a YAML file given with `--overlay`, is merged over the problem file: `experiments/gpt5.yaml`
+gives both roles the experiments' model, and the other files of `experiments/` the ablations' settings.
+`experiments/README.md` has the experiments' commands.
 
 | Flag | Meaning | Default |
 |---|---|---|
 | `--config` | The problem file: the problem's description and its model | required |
 | `--iterations` | How many iterations in all | required |
+| `--overlay` | A YAML file merged over the problem file; may be given several times, each over the ones before | none |
 | `--output` | The run folder; one that holds a run is continued: the same command finishes it, a larger `--iterations` extends it | `runs/<problem>_<date>_<time>` |
 | `--seed` | The seed of the run's random draws; a continued run keeps its own | drawn, and printed |
 | `--target-score` | Stop once the best score reaches it | none |
@@ -109,8 +120,9 @@ detail too. The run folder holds:
 | `history.csv` | One row per completed iteration: its child, the best score, the model, the strategy and the change size |
 | `run.json` | The run's id and seed, and one record per session: when it ran, its command, models and system messages, how it ended |
 | `problem.yaml` | A copy of the problem file |
+| `overlay_N.yaml` | A copy of each overlay merged over it, if any |
 | `operator_texts.json` | The texts of the refine and diverge change sizes |
-| `best_program.py` | The best solution so far, under a comment header |
+| `best_program.py` | The best solution so far, under a comment header (`.cpp` for C++ problems) |
 | `best/iteration_NNNN.py` | The best solution every `snapshot_every` iterations (10 by default) |
 | `log.txt` | Everything logged, details included |
 
@@ -127,6 +139,11 @@ strategies (iterations, how each ended, records, children per change size, score
 ```bash
 .venv/bin/python scripts/report.py runs/circle_packing_1
 ```
+
+`scripts/summary.py RUN_FOLDER ...` summarizes several runs of one problem: each run's best score, its
+best solution's metrics and its cost, then the mean and the best of the best scores. For ALE-Bench-Lite,
+`scripts/private_eval.py BEST_PROGRAM --problem-id ahcNNN` scores a run's best program on the problem's
+private cases, as the paper reports it (`problems/ale/README.md`).
 
 ## Everyday commands
 

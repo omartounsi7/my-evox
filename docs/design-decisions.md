@@ -20,7 +20,7 @@ whole run as pseudocode, in the paper's notation.
 | child | the solution an LLM writes in an iteration |
 | iteration | one call to the solution model and the child it writes, checked, evaluated and stored; a selection that yields a failed child is retried, each attempt being an iteration (D35) |
 | status | how a child's evaluation ended: `ok`, `rejected`, `failed`, `timeout`, `invalid` or `error` (D33) |
-| record | a child whose score beats the run's best score at the time it was evaluated, by more than the stagnation threshold $	au$ |
+| record | a child whose score beats the run's best score at the time it was evaluated, by more than the stagnation threshold $\tau$ |
 | strategy | Python code, written by an LLM, that makes the solution loop's choices: the parent, the inspirations, the change size, and a direction (the paper's "search strategy") |
 | inspirations | the solutions shown in the prompt besides the parent |
 | change size | the variation operator asked of the solution model: free, refine or diverge (the paper's π) |
@@ -173,6 +173,9 @@ depended on Python in my-evolve becomes language-neutral or is done per language
   - MinMaxMinDist, $d = 3$ (lower is better): 4.21 and 4.18 with GPT-5; 4.17 and 4.16 with Gemini-3-Pro
     (Table 2);
   - ALE-Bench-Lite: average private performance 1958.2 with GPT-5 (Figure 3a).
+  `scripts/summary.py` gives a problem's runs' best scores, their mean and best, their best solutions'
+  metrics, and each run's cost. The paper's numbers are metrics: circle packing's `sum_radii`, and the
+  inverse of MinMaxMinDist's `min_max_ratio`.
     **As built** (step 7.3): `scripts/private_eval.py` scores a run's `best_program.cpp` on a problem's
     private cases with skydiscover's `private_eval.py`, unchanged, run in a container of the problem's
     evaluator image: 3 evaluations on the full private set, and their average rank, performance and
@@ -216,6 +219,9 @@ depended on Python in my-evolve becomes language-neutral or is done per language
   the milestones' real runs, and fake models in the tests; never the experiment model.
   *Why:* in Milestone 0, a 3B local model (`qwen2.5-coder:3b`) failed 6 of its 10 children and never
   wrote a strategy that passed its checks, while Claude Haiku 5.5 handled both levels for about $0.05 a run.
+- **As built** (before Phase 8): the problem files keep the development model; `experiments/gpt5.yaml`,
+  an overlay merged over any of them with `--overlay`, gives both roles GPT-5 with the settings above.
+  The ablations' settings are overlays too (`experiments/`).
 
 ### D6. Budget and cost
 - **One iteration is one call to the solution model**, producing one child whatever its status. A retry
@@ -886,15 +892,15 @@ The strategy level's settings, with their defaults:
 |---|---|---|
 | $K$, active strategies | 1 | D19 |
 | $W$, stagnation window | 10% of the iterations | D25 |
-| $\tau$, stagnation threshold | 1% of $\lvert b \rvert$, with a small absolute floor | D25 |
+| $\tau$, stagnation threshold | 1% of $\lvert b \rvert$, with a floor of $10^{-6}$ (P4) | D25 |
 | $n_{\min}$, warm-up iterations | $W$ | D20 |
 | scheduler after warm-up | round-robin | D20 |
 | $T$, rank temperature | 1 | D27 |
 | initial strategy | random | D17 |
 | maximum inspirations | 4 | D12 |
-| direction cap, in characters | to be set | D13 |
-| strategy code length limit, in characters | about 20,000 | D32 |
-| time limit per `observe` or `select` call | to be set | D10 |
+| direction cap, in characters | 1,500 (P1) | D13 |
+| strategy code length limit, in characters | 20,000 (P1) | D32 |
+| time limit per `observe` or `select` call | 5 s per `select`, 1 s per `observe`, 60 s per replay (P2) | D10 |
 | strikes before retirement | 3 | D36 |
 | repair attempts for a strategy | 3 | D34 |
 | attempts per selection, for solutions | 3 | D35 |

@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from fakes import GREEDY_STRATEGY, FakeLLM, solution_with_score, strategy_reply, toy_problem
+from fakes import GREEDY_STRATEGY, TOY, FakeLLM, solution_with_score, strategy_reply, toy_problem
 from test_loop import BETTER, EVEN_BETTER, RAISES
 from toy_runs import ToyRunTest
 
@@ -132,6 +132,15 @@ class WholeRunFolderTest(ToyRunTest):
         copied = (self.output / "problem.yaml").read_text(encoding="utf-8")
         self.assertIn("name: toy", copied)
         self.assertEqual(list(self.output.rglob("*.tmp")), [])
+
+    def test_the_overlays_are_copied_beside_the_problem_file(self) -> None:
+        folder = RunFolder(self.output, ".py", "#")
+        overlay = self.output.parent / "ablation.yaml"
+        overlay.write_text("strategies:\n  directions: none\n", encoding="utf-8")
+        folder.save_problem(TOY / "problem.yaml", [overlay])
+        copied = (self.output / "overlay_1.yaml").read_text(encoding="utf-8")
+        self.assertEqual(copied, "strategies:\n  directions: none\n")
+        self.assertIn("name: toy", (self.output / "problem.yaml").read_text(encoding="utf-8"))
 
     def test_history_holds_each_iteration_its_strategy_and_change_size(self) -> None:
         self.run_four_iterations()

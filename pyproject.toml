@@ -58,6 +58,7 @@ target-version = "py311"
 extend-exclude = [
     "problems/*/initial_program.py",
     "problems/*/evaluator",
+    "problems/ale/private_eval.py",
     "tests/parity/*/",
     "src/my_evox/builtin_strategies",
     "*.md",

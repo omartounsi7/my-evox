@@ -200,6 +200,8 @@ class RunOptions:
     command: tuple[str, ...] = field(default_factory=tuple)
     # The problem file, copied into the run folder; None to copy none
     problem_file: Path | None = None
+    # The overlays merged over it, copied too
+    overlays: tuple[Path, ...] = ()
 
 
 class Run:
@@ -334,7 +336,7 @@ class Run:
         """
         self.folder.save_run_info(self.info)
         if self.options.problem_file is not None:
-            self.folder.save_problem(self.options.problem_file)
+            self.folder.save_problem(self.options.problem_file, self.options.overlays)
         self.check_models()
         initial = self.evaluated_initial_program()
         self.operator_texts = self.written_operator_texts()
@@ -369,6 +371,7 @@ class Run:
         (D44). Raises RunError if the run cannot be continued.
         """
         self.folder.save_run_info(self.info)
+        self.warn_of_other_models()
         self.check_models()
         try:
             history = self.folder.load_history()
@@ -584,6 +587,15 @@ class Run:
             "warm_up": self.warm_up,
             "sessions": [self.new_session()],
         }
+
+    def warn_of_other_models(self) -> None:
+        """Say so when this session's models are not the last session's: changing them is
+        allowed (ME-D50), but a continued run of the experiments given without its overlay
+        (experiments/gpt5.yaml) would go on with the problem file's own."""
+        sessions = self.info["sessions"]
+        before = sessions[-2]["models"] if len(sessions) > 1 else None
+        if before is not None and before != self.session["models"]:
+            logger.warning(console.other_models_line(before, self.session["models"]))
 
     def new_session(self) -> dict[str, Any]:
         """Return the record of this session: when it started, how (the command, the code's

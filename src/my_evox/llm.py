@@ -126,7 +126,9 @@ class OpenAICompatibleLLM(LLM):
             raise LLMError(f"{self.name}: {type(error).__name__}: {error}") from error
         text = response.choices[0].message.content if response.choices else None
         if not text:
-            raise LLMError(f"{self.name}: the reply is empty")
+            # A reasoning model can spend its whole token limit thinking: finish_reason "length"
+            ended = response.choices[0].finish_reason if response.choices else None
+            raise LLMError(f"{self.name}: the reply is empty (finish_reason: {ended})")
         usage = response.usage
         return LLMReply(
             text=text,

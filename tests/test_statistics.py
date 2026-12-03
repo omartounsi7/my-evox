@@ -5,7 +5,7 @@ entry."""
 import unittest
 from dataclasses import replace
 
-from fakes import default_tau, made_up_population, solution_with_score
+from fakes import default_tau, made_solution, made_up_population, solution_with_score
 
 from my_evox.records import Solution
 from my_evox.statistics import (
@@ -118,6 +118,24 @@ class MadeUpPopulationTest(unittest.TestCase):
             "went from 0.500000 to 0.503000",
         )
         self.assertEqual(self.population.deployment_text("s3"), "no child yet")
+
+
+class OutOfOrderDeploymentTest(unittest.TestCase):
+    def test_a_deployment_spans_its_lowest_to_its_highest_iteration(self) -> None:
+        """With several workers, as in Milestone 5: strategy s1 chose iterations 2 and 3, and
+        iteration 3 finished first. Its deployment began at iteration 2, when the best was
+        iteration 1's 0.2; not at 3, which would include iteration 2's 0.5 in the best before
+        it."""
+        initial = made_solution(0.1, 0, None, None, None)
+        earlier = made_solution(0.2, 1, initial, "s0", "free")
+        third = made_solution(0.3, 3, initial, "s1", "refine")
+        second = made_solution(0.5, 2, initial, "s1", "free")
+        population = Population([initial, earlier, third, second], default_tau)
+        self.assertEqual(
+            population.deployment_text("s1"),
+            "iterations 2 to 3, 2 children (2 ok), records 2; the run's best score went from "
+            "0.200000 to 0.500000",
+        )
 
 
 class PercentileTest(unittest.TestCase):

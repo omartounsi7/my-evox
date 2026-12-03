@@ -1,0 +1,4 @@
+# D4's second ablation: one direction, written at the start from the problem alone, shown in
+# every solution prompt and never updated; strategies write none.
+strategies:
+  directions: static

@@ -89,9 +89,15 @@ in YAML, holds the rest. For now it holds:
 
 Every key is checked: a missing key, or one the code does not know, is an error that names it
 and says where it is (D45). New keys arrive with the features that use them.
+
+Overlays, other YAML files given on the command line, are merged over the problem file in turn
+before it is checked: a mapping key by key, anything else replaced whole. So one file can give
+every problem the experiments' models (experiments/gpt5.yaml), or an ablation's setting, without
+copying the problems' files.
 """
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -307,17 +313,27 @@ class Problem:
         return language_of(self.initial_program)
 
     @classmethod
-    def load(cls, problem_file: Path, initial_program: Path, evaluator_folder: Path) -> "Problem":
-        """Read the problem file and check every value and path.
+    def load(
+        cls,
+        problem_file: Path,
+        initial_program: Path,
+        evaluator_folder: Path,
+        overlays: Sequence[Path] = (),
+    ) -> "Problem":
+        """Read the problem file, merge each overlay over it in turn, and check every value and
+        path.
 
-        Raises ProblemError, naming the problem file, if anything is wrong.
+        Raises ProblemError, naming the problem file and its overlays, if anything is wrong.
         """
         check_paths(initial_program, evaluator_folder)
         data = read_yaml(problem_file)
+        for overlay in overlays:
+            data = overlaid(data, read_yaml(overlay))
         try:
             return cls.from_data(data, initial_program, evaluator_folder)
         except ProblemError as error:
-            raise ProblemError(f"{problem_file}: {error}") from None
+            files = " with ".join(str(path) for path in (problem_file, *overlays))
+            raise ProblemError(f"{files}: {error}") from None
 
     @classmethod
     def from_data(cls, data: Any, initial_program: Path, evaluator_folder: Path) -> "Problem":
@@ -531,6 +547,17 @@ def check_paths(initial_program: Path, evaluator_folder: Path) -> None:
         raise ProblemError(str(error)) from None
     if not (evaluator_folder / EVALUATOR_SCRIPT).is_file():
         raise ProblemError(f"the evaluator folder {evaluator_folder} has no {EVALUATOR_SCRIPT}")
+
+
+def overlaid(data: Any, overlay: Any) -> Any:
+    """Return data with overlay merged over it: two mappings key by key, each value merged in
+    turn; anything else is the overlay's."""
+    if not isinstance(data, dict) or not isinstance(overlay, dict):
+        return overlay
+    merged = dict(data)
+    for key, value in overlay.items():
+        merged[key] = overlaid(data[key], value) if key in data else value
+    return merged
 
 
 def read_yaml(path: Path) -> Any:

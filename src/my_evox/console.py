@@ -38,6 +38,16 @@ def skipped_line(iteration: int, iterations: int, reason: str) -> str:
     return f"iteration {iteration}/{iterations}: skipped: {short_error(reason)}"
 
 
+def other_models_line(before: dict[str, list[str]], now: dict[str, list[str]]) -> str:
+    """Return the warning printed when a continued run's models are not its last session's."""
+    changes = [
+        f"{role}: {', '.join(before.get(role, []))} -> {', '.join(models)}"
+        for role, models in now.items()
+        if before.get(role) != models
+    ]
+    return "Warning: the models are not the last session's (" + "; ".join(changes) + ")"
+
+
 def continuing_line(completed: int, iterations: int, best: Solution | None, dropped: int) -> str:
     """Return the line printed when a run is continued (D42)."""
     score = format_score(best.score if best else None)

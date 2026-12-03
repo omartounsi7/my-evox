@@ -1,0 +1,16 @@
+# The experiments' models (D5), merged over any problem file with --overlay: GPT-5 in both roles,
+# as in the paper's GPT-5 column, with skydiscover's benchmark settings: 32,000 tokens per reply,
+# 600 s per call, and the provider's default reasoning effort (the paper states none).
+llm:
+  api_base: https://api.openai.com/v1
+  api_key: ${OPENAI_API_KEY}
+  max_tokens: 32000
+  timeout: 600
+  # Dollars per million tokens: OpenAI's list prices at GPT-5's launch (August 2025). Check
+  # them before the runs: they only compute the costs reported (D6).
+  price_input: 1.25
+  price_output: 10.00
+  solution:
+    - name: gpt-5
+  strategy:
+    - name: gpt-5

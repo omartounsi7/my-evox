@@ -156,6 +156,57 @@ class ProblemTest(unittest.TestCase):
                 with self.assertRaisesRegex(ProblemError, "'timeout' in the evaluation section"):
                     self.load_text(VALID_FILE.replace("timeout: 20", f"timeout: {value}"))
 
+    def test_overlays_are_merged_over_the_problem_file_in_turn(self) -> None:
+        """A mapping key by key, a list replaced whole; the last overlay wins."""
+        models = self.problem_file.with_name("models.yaml")
+        models.write_text(
+            "llm:\n  max_tokens: 32000\n  solution:\n    - name: gpt-5\n", encoding="utf-8"
+        )
+        ablation = self.problem_file.with_name("ablation.yaml")
+        ablation.write_text("strategies:\n  directions: none\n  window: 4\n", encoding="utf-8")
+        self.problem_file.write_text(VALID_FILE, encoding="utf-8")
+        program, evaluator = TOY / "initial_program.py", TOY / "evaluator"
+        problem = Problem.load(self.problem_file, program, evaluator, (models, ablation))
+        self.assertEqual([model.name for model in problem.llm.solution], ["gpt-5"])
+        self.assertEqual(problem.llm.solution[0].max_tokens, 32000)
+        self.assertEqual(problem.llm.solution[0].api_base, "http://localhost:1/v1")
+        self.assertEqual(problem.llm.strategy[0].name, "fake-strategist")
+        strategies = problem.strategies
+        self.assertEqual((strategies.directions, strategies.window), ("none", 4))
+        self.assertEqual(strategies.tau_relative, 0.5)
+
+    def test_an_error_names_the_problem_file_and_its_overlays(self) -> None:
+        overlay = self.problem_file.with_name("broken.yaml")
+        overlay.write_text("strategies:\n  colour: blue\n", encoding="utf-8")
+        self.problem_file.write_text(VALID_FILE, encoding="utf-8")
+        with self.assertRaisesRegex(ProblemError, "problem.yaml with .*broken.yaml: unknown"):
+            Problem.load(
+                self.problem_file, TOY / "initial_program.py", TOY / "evaluator", [overlay]
+            )
+
+    def test_the_experiments_overlays_load_over_every_problem(self) -> None:
+        """experiments/gpt5.yaml and each ablation's, over each problem file (Phase 8)."""
+        root = Path(__file__).parent.parent
+        experiments = sorted((root / "experiments").glob("*.yaml"))
+        self.assertGreaterEqual(len(experiments), 6)
+        for folder in [CIRCLE_PACKING, MIN_MAX_MIN_DIST, *(root / "problems" / "ale").glob("ahc*")]:
+            program = next(folder.glob("initial_program.*"))
+            for overlay in experiments:
+                with self.subTest(problem=folder.name, overlay=overlay.name):
+                    problem = Problem.load(
+                        folder / "problem.yaml", program, folder / "evaluator", [overlay]
+                    )
+                    self.assertEqual(problem.name, folder.name)
+        with_gpt5 = Problem.load(
+            CIRCLE_PACKING / "problem.yaml",
+            CIRCLE_PACKING / "initial_program.py",
+            CIRCLE_PACKING / "evaluator",
+            [root / "experiments" / "gpt5.yaml"],
+        )
+        model = with_gpt5.llm.solution[0]
+        self.assertEqual((model.name, model.reasoning, model.max_tokens), ("gpt-5", True, 32000))
+        self.assertEqual((model.api_key_env, model.timeout), ("OPENAI_API_KEY", 600.0))
+
     def test_an_evaluator_starts_no_containers_unless_set(self) -> None:
         self.assertFalse(self.load_text(VALID_FILE).evaluation.starts_containers)
         given = VALID_FILE.replace("timeout: 20", "timeout: 20\n  starts_containers: true")

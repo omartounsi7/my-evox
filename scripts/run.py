@@ -2,15 +2,17 @@
 
 Usage:
     python scripts/run.py INITIAL_PROGRAM EVALUATION_FOLDER --config PROBLEM_FILE
-        --iterations N [--output FOLDER] [--seed S] [--workers W] [--target-score T]
-        [--patience P] [--verbose]
+        --iterations N [--overlay FILE ...] [--output FOLDER] [--seed S] [--workers W]
+        [--target-score T] [--patience P] [--verbose]
         [--unsafe-local-evaluation] [--unsafe-local-strategies]
 
 The evaluation folder holds the problem's evaluator, in skydiscover's container protocol (a
 Dockerfile and an evaluate.sh). Every child is evaluated in a container built from it, and every
 strategy runs in a container of its own (D10), so Docker must be installed and running. The run
 folder defaults to runs/<problem name>_<date>_<time>; one that holds a run is continued, the
-same command finishing it, a larger --iterations extending it (D42). The run is
+same command finishing it, a larger --iterations extending it (D42). Each --overlay is a YAML
+file merged over the problem file, such as experiments/gpt5.yaml for the experiments' models;
+a continued run needs the same overlays, its llm section aside. The run is
 logged to the console and to log.txt in the run folder, which gets every detail; --verbose
 shows the details on the console too.
 
@@ -79,6 +81,14 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     parser.add_argument("--config", type=Path, required=True, help="the problem file (YAML)")
     parser.add_argument(
         "--iterations", type=positive_integer, required=True, help="how many iterations in all"
+    )
+    parser.add_argument(
+        "--overlay",
+        type=Path,
+        action="append",
+        default=[],
+        help="a YAML file merged over the problem file, such as experiments/gpt5.yaml; "
+        "may be given several times, each merged over the ones before",
     )
     parser.add_argument(
         "--output",
@@ -185,7 +195,10 @@ def main(arguments: list[str]) -> int:
     stop_on_sigterm()
     output = parsed.output
     try:
-        problem = Problem.load(parsed.config, parsed.initial_program, parsed.evaluation_folder)
+        overlays = tuple(parsed.overlay)
+        problem = Problem.load(
+            parsed.config, parsed.initial_program, parsed.evaluation_folder, overlays
+        )
         output = parsed.output or default_output(problem.name)
         # Labels the containers of this session
         run_id = uuid.uuid4().hex
@@ -200,6 +213,7 @@ def main(arguments: list[str]) -> int:
             patience=parsed.patience,
             command=("scripts/run.py", *arguments),
             problem_file=parsed.config,
+            overlays=overlays,
         )
         run_problem(problem, parsed, options, run_id)
     except (ProblemError, RunError, MissingKeyError, ContainerError, OSError) as error:

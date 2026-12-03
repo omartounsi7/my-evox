@@ -12,6 +12,7 @@
     run.json                the run's id and seed, and one record per session: when it ran,
                             how it was started, its models and system messages, how it ended
     problem.yaml            a copy of the problem file, from the first session
+    overlay_N.yaml          a copy of each overlay merged over it, in order, if any
     operator_texts.json     the texts of the refine and diverge changes the run uses (D14)
     static_direction.txt    the run's one direction, in D4's static ablation only
     best_program.<ext>      the best solution so far under a comment header, with the
@@ -34,6 +35,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -207,9 +209,11 @@ class RunFolder:
         """Write run.json whole, replacing what it held."""
         write_whole(self.path / RUN_FILE, json.dumps(info, indent=2) + "\n")
 
-    def save_problem(self, problem_file: Path) -> None:
-        """Copy the problem file into the run folder."""
+    def save_problem(self, problem_file: Path, overlays: Sequence[Path] = ()) -> None:
+        """Copy the problem file into the run folder, and each overlay merged over it."""
         shutil.copyfile(problem_file, self.path / PROBLEM_COPY)
+        for number, overlay in enumerate(overlays, start=1):
+            shutil.copyfile(overlay, self.path / f"overlay_{number}.yaml")
 
     def save_operator_texts(self, texts: dict[str, str]) -> None:
         """Write operator_texts.json: the text of each change size that has one, by name."""

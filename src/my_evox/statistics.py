@@ -205,7 +205,8 @@ class Population:
         return "Outcomes per change size: " + "; ".join(parts)
 
     def strategy_children(self, strategy_id: str) -> list[Solution]:
-        """Return a strategy's own children, in order."""
+        """Return a strategy's own children, in the order they were stored: with several
+        workers, not always the order of their iterations."""
         return [solution for solution in self.solutions if solution.strategy_id == strategy_id]
 
     def records_text(self, children: list[Solution]) -> str:
@@ -234,7 +235,11 @@ class Population:
         children = self.strategy_children(strategy_id)
         if not children:
             return "no child yet"
-        first, last = children[0].iteration, children[-1].iteration
+        # Its lowest and highest iterations, not its first and last children stored: with
+        # several workers, children finish out of order (Milestone 5: a strategy that began at
+        # iteration 22 was said to begin at 23, the first of its children to finish).
+        iterations = [child.iteration for child in children]
+        first, last = min(iterations), max(iterations)
         statuses = Counter(child.result.status.value for child in children)
         counts = ", ".join(f"{count} {status}" for status, count in statuses.items())
         records = sum(child.id in self.records for child in children)

@@ -1,0 +1,4 @@
+# D4's first ablation, merged over a problem file with --overlay: strategies write no direction,
+# and only choose among the change sizes, as in the paper.
+strategies:
+  directions: none

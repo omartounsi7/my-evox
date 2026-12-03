@@ -29,12 +29,13 @@ KEY_VARIABLE = "MY_EVOX_TEST_API_KEY"
 SETTINGS = ModelSettings("test-model", "http://localhost:1/v1", price_input=0.1, price_output=0.5)
 
 
-def reply_with(text: str | None) -> Any:
+def reply_with(text: str | None, finish_reason: str = "stop") -> Any:
     """Return an object shaped like the openai package's reply holding text, from a prompt of
     1,000 tokens and with 200 tokens of its own."""
     message = mock.Mock(content=text)
     usage = mock.Mock(prompt_tokens=1000, completion_tokens=200)
-    return mock.Mock(choices=[mock.Mock(message=message)], usage=usage)
+    choice = mock.Mock(message=message, finish_reason=finish_reason)
+    return mock.Mock(choices=[choice], usage=usage)
 
 
 class ApiKeyTest(unittest.TestCase):
@@ -112,6 +113,11 @@ class RequestTest(unittest.TestCase):
     def test_an_empty_reply_is_an_error(self) -> None:
         with self.assertRaisesRegex(LLMError, "the reply is empty"):
             self.ask(SETTINGS, reply_with(None))
+
+    def test_an_empty_reply_says_why_the_server_ended_it(self) -> None:
+        """A reasoning model may spend its whole token limit thinking."""
+        with self.assertRaisesRegex(LLMError, r"empty \(finish_reason: length\)"):
+            self.ask(SETTINGS, reply_with("", "length"))
 
 
 class EnsembleTest(unittest.TestCase):

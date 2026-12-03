@@ -1,0 +1,3 @@
+# D4's fourth ablation: two strategies active at once (D19), taking turns after their warm-ups.
+strategies:
+  active_strategies: 2
